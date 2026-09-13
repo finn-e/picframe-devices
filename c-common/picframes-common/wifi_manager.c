@@ -12,7 +12,6 @@
 #include "lwip/api.h"
 #include "cJSON.h"
 #include "config_store.h"
-#include "axp2101.h"
 
 static const char *TAG = "WifiManager";
 
