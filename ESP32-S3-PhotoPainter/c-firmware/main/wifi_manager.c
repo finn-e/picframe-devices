@@ -4,6 +4,8 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_mac.h"
+#include "esp_system.h"
 #include "esp_http_server.h"
 #include "lwip/sockets.h"
 #include "lwip/sys.h"
@@ -17,6 +19,7 @@ static const char *TAG = "WifiManager";
 static esp_netif_t *sta_netif = NULL;
 static esp_netif_t *ap_netif = NULL;
 static bool wifi_connected = false;
+static bool wifi_connecting = false;
 static char device_mac_str[18] = {0}; // XX:XX:XX:XX:XX:XX
 static char device_mac_flat[13] = {0}; // XXXXXXXXXXXX
 
@@ -30,6 +33,21 @@ static void event_handler(void* arg, esp_event_base_t event_base, int32_t event_
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_connected = false;
         ESP_LOGI(TAG, "Disconnected from Wi-Fi");
+        // A single esp_wifi_connect() call can fail transiently (AP busy
+        // mid-handshake, momentary auth timeout, etc) and the driver just
+        // gives up rather than retrying on its own. If we're still inside
+        // an active connect attempt (wifi_connect_sta's wait loop), re-issue
+        // the connect so a transient failure doesn't burn the whole timeout
+        // window doing nothing.
+        if (wifi_connecting) {
+            esp_wifi_connect();
+        }
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_STACONNECTED) {
+        wifi_event_ap_staconnected_t *e = (wifi_event_ap_staconnected_t *) event_data;
+        ESP_LOGI(TAG, "AP: station connected " MACSTR, MAC2STR(e->mac));
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_AP_STADISCONNECTED) {
+        wifi_event_ap_stadisconnected_t *e = (wifi_event_ap_stadisconnected_t *) event_data;
+        ESP_LOGI(TAG, "AP: station disconnected " MACSTR, MAC2STR(e->mac));
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         wifi_connected = true;
         ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
@@ -85,6 +103,7 @@ bool wifi_connect_sta(const char *ssid, const char *password, int timeout_s) {
     esp_wifi_set_mode(WIFI_MODE_STA);
     esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
     esp_wifi_start();
+    wifi_connecting = true;
     esp_wifi_connect();
 
     int elapsed = 0;
@@ -92,6 +111,7 @@ bool wifi_connect_sta(const char *ssid, const char *password, int timeout_s) {
         vTaskDelay(pdMS_TO_TICKS(100));
         elapsed++;
     }
+    wifi_connecting = false;
 
     if (wifi_connected) {
         ESP_LOGI(TAG, "Wi-Fi Connected!");
@@ -146,6 +166,8 @@ static void dns_server_task(void *pvParameters) {
             ESP_LOGE(TAG, "recvfrom failed: errno %d", errno);
             break;
         }
+
+        ESP_LOGI(TAG, "DNS: query received (%d bytes) from " IPSTR, len, IP2STR((esp_ip4_addr_t *)&source_addr.sin_addr.s_addr));
 
         if (len > 12) {
             // Very simple DNS parser + response creator mapping everything to 192.168.4.1
@@ -236,6 +258,7 @@ static void url_decode(char *dst, const char *src) {
 // ── Captive Portal Web Server handlers ────────────────────────────────────────
 static esp_err_t root_get_handler(httpd_req_t *req) {
     char host[64] = {0};
+    ESP_LOGI(TAG, "HTTP: request for %s", req->uri);
     if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) == ESP_OK) {
         // If not matching our gateway IP or local hostname, redirect to portal page
         if (strstr(host, "192.168.4.1") == NULL && strstr(host, "picframe.setup") == NULL) {
@@ -264,20 +287,27 @@ static esp_err_t root_get_handler(httpd_req_t *req) {
     char *html = malloc(8192);
     if (!html) return ESP_FAIL;
 
+    // Light theme, plain solid colors/borders only (no backdrop-filter,
+    // gradient text-clip, or external font @import) — captive-portal mini
+    // browsers (Android/iOS) run with no internet route yet and often don't
+    // support those CSS features, which is what made the old dark glass
+    // theme render broken/illegible on-device even though it looked fine in
+    // a normal desktop browser.
     snprintf(html, 8192,
              "<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
              "<title>PicFrame Setup</title><style>"
              "*{{box-sizing:border-box;margin:0;padding:0}}"
-             "body{{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}}"
-             ".card{{background:rgba(30,41,59,.8);border:1px solid rgba(255,255,255,.08);padding:32px;border-radius:20px;width:100%%;max-width:440px}}"
-             "h2{{font-weight:700;font-size:1.7rem;margin-bottom:6px;background:linear-gradient(135deg,hsl(190,100%%,55%%),hsl(260,90%%,65%%));-webkit-background-clip:text;-webkit-text-fill-color:transparent;text-align:center}}"
+             "body{{font-family:-apple-system,system-ui,sans-serif;background:#f1f5f9;color:#1e293b;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}}"
+             ".card{{background:#ffffff;border:1px solid #e2e8f0;padding:32px;border-radius:16px;width:100%%;max-width:440px;box-shadow:0 4px 16px rgba(15,23,42,.08)}}"
+             "h2{{font-weight:700;font-size:1.6rem;margin-bottom:6px;color:#0891b2;text-align:center}}"
              ".sub{{text-align:center;color:#64748b;font-size:.85rem;margin-bottom:20px}}"
-             ".err{{color:hsl(0,85%%,65%%);background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.2);padding:10px;border-radius:8px;margin-bottom:14px;font-size:.82rem;text-align:center}}"
-             "label{{display:block;font-size:.82rem;color:#94a3b8;margin-bottom:4px;font-weight:500}}"
+             ".err{{color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;padding:10px;border-radius:8px;margin-bottom:14px;font-size:.82rem;text-align:center}}"
+             "label{{display:block;font-size:.82rem;color:#475569;margin-bottom:4px;font-weight:600}}"
              ".ig{{margin-bottom:14px}}"
-             "input[type=text],input[type=password]{{width:100%%;padding:10px 12px;background:rgba(15,23,42,.6);border:1px solid rgba(255,255,255,.1);border-radius:8px;color:#fff;font-size:.92rem}}"
-             "input[type=submit]{{width:100%%;padding:12px;border:none;border-radius:9px;background:linear-gradient(135deg,hsl(190,100%%,45%%),hsl(260,90%%,55%%));color:#fff;font-size:.97rem;font-weight:600;cursor:pointer;margin-top:4px}}"
-             ".notice{{background:rgba(99,102,241,.12);border:1px solid rgba(99,102,241,.3);border-radius:10px;padding:12px;font-size:.82rem;margin-bottom:20px;color:#a5b4fc;line-height:1.5}}"
+             "input[type=text],input[type=password]{{width:100%%;padding:10px 12px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;color:#1e293b;font-size:.92rem}}"
+             "input[type=text]:focus,input[type=password]:focus{{outline:none;border-color:#0891b2}}"
+             "input[type=submit]{{width:100%%;padding:12px;border:none;border-radius:9px;background:#0891b2;color:#fff;font-size:.97rem;font-weight:600;cursor:pointer;margin-top:4px}}"
+             ".notice{{background:#ecfeff;border:1px solid #a5f3fc;border-radius:10px;padding:12px;font-size:.82rem;margin-bottom:20px;color:#0e7490;line-height:1.5}}"
              "</style></head><body><div class=\"card\">"
              "<h2>PicFrame Setup</h2><div class=\"sub\">Device ID: %s &nbsp;|&nbsp; MAC: %s</div>"
              "%s"
@@ -335,14 +365,29 @@ static esp_err_t save_post_handler(httpd_req_t *req) {
         token = strtok(NULL, "&");
     }
 
-    config_save_wifi(&cfg);
-    ESP_LOGI(TAG, "WiFi config saved. Rebooting...");
+    bool saved = config_save_wifi(&cfg);
+    ESP_LOGI(TAG, "WiFi config saved: %s (ssid=\"%s\"). Rebooting...", saved ? "yes" : "NO — SAVE FAILED", cfg.ssid);
 
-    const char *resp = "<html><body><h2>Saved! Rebooting...</h2></body></html>";
+    const char *resp = "<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        "<title>PicFrame Setup</title><style>"
+        "*{box-sizing:border-box;margin:0;padding:0}"
+        "body{font-family:-apple-system,system-ui,sans-serif;background:#f1f5f9;color:#1e293b;min-height:100vh;"
+        "display:flex;align-items:center;justify-content:center;padding:20px}"
+        ".card{background:#fff;border:1px solid #e2e8f0;padding:32px;border-radius:16px;width:100%;max-width:440px;"
+        "box-shadow:0 4px 16px rgba(15,23,42,.08);text-align:center}"
+        "h2{font-weight:700;font-size:1.4rem;color:#0891b2;margin-bottom:6px}"
+        ".sub{color:#64748b;font-size:.85rem}"
+        "</style></head><body><div class=\"card\">"
+        "<h2>Saved!</h2><div class=\"sub\">Rebooting and connecting to Wi-Fi&hellip;</div>"
+        "</div></body></html>";
     httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
 
     vTaskDelay(pdMS_TO_TICKS(1000));
-    axp2101_reboot();
+    // esp_restart() (soft CPU reset) rather than axp2101_reboot() (PMIC power
+    // cycle) — cutting board power this soon after fclose() risks losing the
+    // SPIFFS write before it's committed to physical flash, which is exactly
+    // why saved wifi config was never surviving a reboot.
+    esp_restart();
     return ESP_OK;
 }
 
@@ -368,6 +413,18 @@ void wifi_start_ap_and_portal(const char *reason) {
     esp_wifi_set_config(WIFI_IF_AP, &ap_config);
     esp_wifi_start();
 
+    // Advertise ourselves as the DNS server in DHCP offers — without this,
+    // clients get an IP/gateway but no resolver at all, so "picframe.setup"
+    // never even reaches our DNS hijacker below, and the OS never triggers
+    // its captive-portal UI (that relies on DNS-based connectivity probes).
+    esp_netif_dhcps_stop(ap_netif);
+    esp_netif_dns_info_t dns_info = {0};
+    dns_info.ip.type = ESP_IPADDR_TYPE_V4;
+    dns_info.ip.u_addr.ip4.addr = esp_ip4addr_aton("192.168.4.1");
+    esp_netif_set_dns_info(ap_netif, ESP_NETIF_DNS_MAIN, &dns_info);
+    esp_netif_dhcps_option(ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER, &dns_info, sizeof(dns_info));
+    esp_netif_dhcps_start(ap_netif);
+
     // Start DNS server task
     xTaskCreate(dns_server_task, "dns_server", 4096, NULL, 5, &dns_task_handle);
 
@@ -375,8 +432,24 @@ void wifi_start_ap_and_portal(const char *reason) {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_open_sockets = 4;
     config.ctrl_port = 32768;
+    // Default 4096 overflowed in practice (save_post_handler's stack usage —
+    // form buffer + cJSON — plus the "*" catch-all handling captive-portal
+    // probe requests during the same session).
+    config.stack_size = 8192;
+    // Required for uri="*" below to actually behave as a wildcard; without
+    // it "*" is matched as a literal string, so it never matches and OS
+    // captive-portal probes (/generate_204 etc.) fall through to a bare 404
+    // instead of being redirected to the setup page.
+    config.uri_match_fn = httpd_uri_match_wildcard;
+    // Header buffer size is CONFIG_HTTPD_MAX_REQ_HDR_LEN (Kconfig, set in
+    // sdkconfig.defaults) — the 512-byte default is too small for real-world
+    // captive-portal probes, whose Sec-Fetch-*/sec-ch-ua/etc headers push the
+    // total well past that, and httpd rejects the whole request with
+    // "header fields are too long" before our handler ever runs.
 
-    if (httpd_start(&web_server, &config) == ESP_OK) {
+    esp_err_t httpd_ret = httpd_start(&web_server, &config);
+    ESP_LOGI(TAG, "httpd_start: %s", esp_err_to_name(httpd_ret));
+    if (httpd_ret == ESP_OK) {
         httpd_uri_t root_uri = {
             .uri       = "/",
             .method    = HTTP_GET,

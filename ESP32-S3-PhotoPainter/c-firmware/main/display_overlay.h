@@ -15,5 +15,6 @@ void display_overlay_battery_square(uint8_t *buf, int battery_pct);
 void display_overlay_caption(uint8_t *buf, const char *filename, const char *mode, const char *description, bool is_portrait, int battery_pct);
 void display_overlay_status(uint8_t *buf, const char *text);
 void display_overlay_debug(uint8_t *buf, const char **lines, int line_count);
+void display_overlay_message(uint8_t *buf, const char **lines, int line_count, int battery_pct);
 
 #endif // DISPLAY_OVERLAY_H

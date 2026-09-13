@@ -349,6 +349,28 @@ void display_overlay_caption(uint8_t *buf, const char *filename, const char *mod
     }
 }
 
+void display_overlay_message(uint8_t *buf, const char **lines, int line_count, int battery_pct) {
+    if (!lines || line_count <= 0) return;
+    int shift = (battery_pct >= 0 && battery_pct < CRITICAL_BATTERY_PCT) ? BANNER_H : 0;
+    int line_height = 10;
+
+    // Count non-blank lines so blank spacer entries don't consume a text row
+    // (they're only there to add a visual gap between logical groups).
+    int visible = 0;
+    for (int i = 0; i < line_count; i++) if (lines[i] && strlen(lines[i]) > 0) visible++;
+    if (visible == 0) return;
+
+    int idx = 0;
+    for (int i = 0; i < line_count; i++) {
+        if (!lines[i] || strlen(lines[i]) == 0) continue;
+        char upper[128] = {0};
+        for (int j = 0; lines[i][j] != '\0' && j < 127; j++) upper[j] = toupper((int)lines[i][j]);
+        int y = HEIGHT - 18 - shift - (visible - 1 - idx) * line_height;
+        render_outlined_text_line(buf, upper, y, 1, -1);
+        idx++;
+    }
+}
+
 void display_overlay_status(uint8_t *buf, const char *text) {
     if (!text || strlen(text) == 0) return;
     char text_upper[80] = {0};

@@ -114,20 +114,14 @@ static void draw_message_screen(const char **lines, int count, const char *orien
         memset(buf, 0x11, EPD_BUF_SIZE); // White fallback
     }
 
-    // Paint lines onto the buffer
-    
-    if (strstr(orientation, "portrait") != NULL) {
-        for (int i = 0; i < count; i++) {
-            // Draw visual portrait text
-            display_overlay_caption(buf, logo_path, "details", lines[i], true, 100);
-        }
-    } else {
-        for (int i = 0; i < count; i++) {
-            display_overlay_caption(buf, logo_path, "details", lines[i], false, 100);
-        }
-    }
-
-    display_overlay_battery_square(buf, axp2101_get_battery_percentage());
+    // Paint lines onto the buffer. display_overlay_caption draws a single
+    // caption at a fixed y-position; calling it once per line (the old code)
+    // stacked every line on top of the others at that same row, producing
+    // unreadable overlapping text. display_overlay_message stacks each line
+    // its own row instead.
+    int battery_pct = axp2101_get_battery_percentage();
+    display_overlay_message(buf, lines, count, battery_pct);
+    display_overlay_battery_square(buf, battery_pct);
     
     const char *out_path = "/sd/msg_screen.bin";
     FILE *f = fopen(out_path, "wb");
@@ -215,7 +209,7 @@ static void run_offline_fallback(void) {
             "",
             "TO RECONFIGURE CONNECT TO:",
             ap_name,
-            "THEN VISIT: picframe.setup"
+            "VISIT PICFRAME.SETUP OR 192.168.4.1"
         };
         draw_message_screen(lines, 6, sd_cfg.orientation);
         wifi_start_ap_and_portal("wifi_failed");
@@ -251,7 +245,8 @@ static void run_connected_sequence(void) {
     if (api_get_daily_config(&dcfg, FIRMWARE_VERSION)) {
         wifi_cfg.landscape_flipped = dcfg.landscape_flipped;
         wifi_cfg.portrait_flipped = dcfg.portrait_flipped;
-        config_save_wifi(&wifi_cfg);
+        bool flip_save_ok = config_save_wifi(&wifi_cfg);
+        ESP_LOGI(TAG, "Flip-flags resave: %s (ssid=\"%s\")", flip_save_ok ? "ok" : "FAILED", wifi_cfg.ssid);
         
         // 4. Download zip if changed
         if (strcmp(dcfg.daily_zip_version, sd_cfg.daily_zip_version) != 0) {
@@ -324,11 +319,13 @@ void app_main(void) {
     }
 
     if (force_portal || strlen(wifi_cfg.ssid) == 0) {
+        char ap_name[64];
+        snprintf(ap_name, sizeof(ap_name), "PicFrame-%s", mac_str);
         const char *lines[] = {
             "PICFRAME ONBOARDING",
             "CONNECT TO WI-FI AP:",
-            "PicFrame-<MAC>",
-            "THEN VISIT: picframe.setup"
+            ap_name,
+            "VISIT PICFRAME.SETUP OR 192.168.4.1"
         };
         draw_message_screen(lines, 4, sd_cfg.orientation);
         wifi_start_ap_and_portal("setup");

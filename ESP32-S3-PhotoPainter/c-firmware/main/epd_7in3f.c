@@ -70,19 +70,16 @@ static void epd_wait_busy(uint32_t timeout_ms) {
 bool epd_init(void) {
     epd_has_timeout = false;
 
-    // 1. Enable power via TPS22916 load-switch
+    // EPD_VCC is powered via the AXP2101 PMIC (ALDO3), already enabled by
+    // axp2101_init() at boot — no load-switch GPIO on this board.
+
+    // 1. Configure control GPIOs
     gpio_config_t io_conf = {
-        .pin_bit_mask = (1ULL << EPD_POWER_PIN),
+        .pin_bit_mask = (1ULL << EPD_DC_PIN) | (1ULL << EPD_CS_PIN) | (1ULL << EPD_RST_PIN),
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
     };
-    gpio_config(&io_conf);
-    gpio_set_level(EPD_POWER_PIN, 1);
-    epd_delay_ms(50);
-
-    // 2. Configure other control GPIOs
-    io_conf.pin_bit_mask = (1ULL << EPD_DC_PIN) | (1ULL << EPD_CS_PIN) | (1ULL << EPD_RST_PIN);
     gpio_config(&io_conf);
     
     io_conf.pin_bit_mask = (1ULL << EPD_BUSY_PIN);
@@ -263,5 +260,5 @@ void epd_display_file(const char *filepath, const char *orientation) {
 }
 
 void epd_power_off(void) {
-    gpio_set_level(EPD_POWER_PIN, 0);
+    // EPD_VCC is cut via the AXP2101 PMIC (axp2101_disable_power), not a GPIO.
 }
