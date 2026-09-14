@@ -28,8 +28,13 @@
 #include "config_store.h"
 #include "display_overlay.h"
 #include "epd.h"
+#include "ota_updater.h"
 #include "wifi_manager.h"
 #include "zip_extractor.h"  // now provided by xiao-common (XiaoCommon::ZipExtractor)
+
+#ifndef FW_VERSION
+#define FW_VERSION "0.0.0-unknown"
+#endif
 
 using namespace XiaoCommon;
 
@@ -350,7 +355,7 @@ void runConnectedSequence() {
   ApiClient::syncNtp();
 
   String zipUrl;
-  bool ok = ApiClient::callUpdate(serverUrl, macStr, token, kHwProfile, updateVer, updateVer,
+  bool ok = ApiClient::callUpdate(serverUrl, macStr, token, kHwProfile, updateVer, FW_VERSION,
                                    zipUrl);
   if (!ok) {
     failReason = "UPDATE CHECK FAILED: TRANSPORT ERROR";
@@ -358,11 +363,16 @@ void runConnectedSequence() {
     return;
   }
   if (zipUrl.length() > 0) {
-    // OTA is not implemented for this compiled-firmware port -- see the
-    // file-level comment. Logged so a checkin against a pending update is
-    // still visible in the serial console.
-    Serial.printf("Update available (NOT APPLIED -- OTA unimplemented): %s\n", zipUrl.c_str());
+    // This is the daily image-bundle zip URL (kind=zip, the server's
+    // default), not a firmware update -- it is downloaded further below
+    // as part of the daily.zip flow. Logged here only for visibility.
+    Serial.printf("Daily zip update available: %s\n", zipUrl.c_str());
   }
+
+  // Real firmware OTA: a separate, explicit kind=bin check against
+  // FW_VERSION (see ota_updater.h). Runs once per wake cycle, same cadence
+  // as the rest of this sequence -- fails soft on any error.
+  OtaUpdater::checkAndApply(serverUrl, macStr, token, kHwProfile);
 
   // Registration cascade (ported from boot.py, now run here since there is
   // no separate boot-stage equivalent in this firmware).

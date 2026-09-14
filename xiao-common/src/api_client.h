@@ -40,7 +40,7 @@ class ApiClient {
   static void makeHeaders(HTTPClient& http, const String& mac, const String& token,
                            const String& fwVersion = String());
 
-  // GET /api/update?hw=<hwProfile>&version=<updateVersion>
+  // GET /api/update?hw=<hwProfile>&version=<updateVersion>[&kind=<kind>]
   // Mirrors call_update: a non-200 response (including 404s the server may
   // use to say "nothing for this hw/version") is treated the same as "no
   // update" -- returns true with `outZipUrl` left empty. Only a transport-
@@ -48,9 +48,15 @@ class ApiClient {
   // callers should treat as "unknown, try again later" rather than "no
   // update", exactly like an uncaught exception would in the Python
   // version.
+  //
+  // `kind` is appended as a `&kind=<kind>` query param when non-empty; leave
+  // it empty (the default) to preserve existing callers' behavior, which
+  // rely on the server's default `kind=zip` (daily image-bundle updates).
+  // OtaUpdater passes kind="bin" to request a firmware binary instead.
   static bool callUpdate(const String& serverUrl, const String& mac, const String& token,
                           const String& hwProfile, const String& updateVersion,
-                          const String& fwVersion, String& outZipUrl);
+                          const String& fwVersion, String& outZipUrl,
+                          const String& kind = String());
 
   // GET /api/daily-config. Returns true and populates `outDoc` on success
   // (HTTP 200), false otherwise (mirrors call_daily_config's raise).

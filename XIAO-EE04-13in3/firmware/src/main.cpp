@@ -42,12 +42,18 @@
 #include "config_store.h"
 #include "display_overlay.h"
 #include "epd.h"
+#include "ota_updater.h"
 #include "wifi_manager.h"
 #include "zip_extractor.h"
+
+#ifndef FW_VERSION
+#define FW_VERSION "0.0.0-unknown"
+#endif
 
 using XiaoCommon::ApiClient;
 using XiaoCommon::Battery;
 using XiaoCommon::ConfigStore;
+using XiaoCommon::OtaUpdater;
 using XiaoCommon::PortalReason;
 using XiaoCommon::RefreshResult;
 using XiaoCommon::WifiManager;
@@ -247,16 +253,23 @@ void runConnectedSequence() {
   ApiClient::syncNtp();
 
   String zipUrl;
-  if (!ApiClient::callUpdate(serverUrl, macStr, token, kHwProfile, updateVer, updateVer, zipUrl)) {
+  if (!ApiClient::callUpdate(serverUrl, macStr, token, kHwProfile, updateVer, FW_VERSION,
+                              zipUrl)) {
     failReason = "UPDATE CHECK FAILED: transport error";
     runOfflineFallback();
     return;
   }
   if (zipUrl.length() > 0) {
-    // Not ported: no on-device OTA applier exists for this firmware (see
-    // file header). Logged so the operator can see an update is pending.
-    Serial.println("Update available but not applied (no OTA applier ported): " + zipUrl);
+    // This is the daily image-bundle zip URL (kind=zip, the server's
+    // default), not a firmware update -- it is downloaded further below via
+    // callDailyZip(). Logged here only for visibility.
+    Serial.println("Daily zip update available: " + zipUrl);
   }
+
+  // Real firmware OTA: a separate, explicit kind=bin check against
+  // FW_VERSION (see ota_updater.h). Runs once per wake cycle, same cadence
+  // as the rest of this sequence -- fails soft on any error.
+  OtaUpdater::checkAndApply(serverUrl, macStr, token, kHwProfile);
 
   JsonDocument dcfg;
   if (!ApiClient::callDailyConfig(serverUrl, macStr, token, updateVer, dcfg)) {

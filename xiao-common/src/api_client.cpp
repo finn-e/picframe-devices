@@ -46,10 +46,13 @@ void ApiClient::makeHeaders(HTTPClient& http, const String& mac, const String& t
 
 bool ApiClient::callUpdate(const String& serverUrl, const String& mac, const String& token,
                             const String& hwProfile, const String& updateVersion,
-                            const String& fwVersion, String& outZipUrl) {
+                            const String& fwVersion, String& outZipUrl, const String& kind) {
   WiFiClientSecure secureClient;
   HTTPClient http;
   String url = serverUrl + "/api/update?hw=" + hwProfile + "&version=" + updateVersion;
+  if (kind.length() > 0) {
+    url += "&kind=" + kind;
+  }
   if (!beginRequest(http, secureClient, url)) return false;
   http.setTimeout(10000);
   makeHeaders(http, mac, token, fwVersion);
