@@ -1,0 +1,658 @@
+// ==========================================================================
+// XIAO-EE04-7in3 Arduino/PlatformIO port of main.py (+ boot.py's register
+// cascade). Flow: check WiFi -> check server -> /api/update -> register ->
+// /api/daily-config -> /api/daily-zip -> /api/refresh -> render -> sleep.
+// Falls back to AP captive portal when WiFi/server is unreachable.
+// Buttons: KEY1(GPIO2)=check-in, KEY2(GPIO3)=orientation, KEY3(GPIO5)=skip.
+//
+// Judgment calls / known gaps vs. the MicroPython original -- see the
+// final report for the full list:
+//  - OTA firmware update (download_and_apply_update) is NOT implemented.
+//    The Python mechanism copies .py source files onto a filesystem and
+//    soft-resets, which has no equivalent for compiled firmware. callUpdate
+//    is still invoked (so the server sees checkins correctly) but a
+//    non-empty zip URL is only logged, not applied.
+//  - ESP32-S3 ext0/ext1 wakeup mapped 1:1 to KEY1/KEY2 as in the Python;
+//    verified against esp_sleep.h that ext0 is supported on S3's RTC IO
+//    (GPIO2/3 are both within the RTC-capable range).
+// ==========================================================================
+
+#include <Arduino.h>
+#include <LittleFS.h>
+#include <WiFi.h>
+#include <esp_sleep.h>
+#include <vector>
+
+#include "api_client.h"
+#include "battery.h"
+#include "config_store.h"
+#include "display_overlay.h"
+#include "epd.h"
+#include "wifi_manager.h"
+#include "zip_extractor.h"
+
+using namespace XiaoCommon;
+
+namespace {
+
+constexpr int kKey1Pin = 2;  // full server check-in
+constexpr int kKey2Pin = 3;  // toggle orientation
+constexpr int kKey3Pin = 5;  // skip to next image
+constexpr const char* kHwProfile = "Seeed-EE04-Spectra6-7in3";
+constexpr const char* kResolution = "800x480";
+constexpr size_t kFrameBytes = Epd7in3f::kFrameBytes;
+
+String macStr;
+JsonDocument wifiCfg;
+JsonDocument sdCfg;
+String failReason;
+
+bool key1Pressed = false;
+bool key2Pressed = false;
+bool key3Pressed = false;
+
+// ---- small helpers mirroring main.py's module-level functions ----
+
+String sdStr(const char* key, const char* def) {
+  const char* v = sdCfg[key] | def;
+  return String(v);
+}
+
+int getBatPct() {
+  int pct;
+  if (!Battery::getPercentage(pct)) return -1;  // -1 mirrors Python's None
+  if (pct < 20 && Battery::isUsbConnected()) return 20;
+  return pct;
+}
+
+void wipeImages() {
+  File dir = LittleFS.open("/images");
+  if (!dir || !dir.isDirectory()) return;
+  File entry = dir.openNextFile();
+  std::vector<String> toRemove;
+  while (entry) {
+    String name = entry.name();
+    if (name.endsWith(".bin")) toRemove.push_back(String("/images/") + name);
+    entry = dir.openNextFile();
+  }
+  dir.close();
+  for (auto& p : toRemove) LittleFS.remove(p);
+}
+
+String resolveImagePath(const String& basename) {
+  String orientation = sdStr("orientation", "landscape");
+  String suffix = (orientation.indexOf("landscape") >= 0) ? "_l.bin" : "_p.bin";
+  return "/images/" + basename + suffix;
+}
+
+void hardReboot() {
+  Serial.println("Hard reboot...");
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  delay(100);
+  ESP.restart();
+}
+
+void softReboot() { hardReboot(); }  // Arduino has no separate soft-reset primitive worth porting
+
+void waitWithButtons(uint32_t seconds);
+void actionPwrCheckin();
+void actionToggleOrientation();
+void actionKeySkip();
+
+void goToSleep(uint32_t seconds) {
+  if (sdCfg["debug"] | false) {
+    Serial.printf("DEBUG mode -- light sleep for %us\n", seconds);
+    delay(seconds * 1000UL);
+    ESP.restart();
+    return;
+  }
+  if (Battery::isUsbConnected()) {
+    Serial.printf("USB connected -- simulating sleep for %us\n", seconds);
+    waitWithButtons(seconds);
+    return;
+  }
+
+  Serial.printf("Deep sleeping for %us\n", seconds);
+  // KEY1 (GPIO2) -> ext0, wakes on any press.
+  // KEY2 (GPIO3) -> ext1, wakes on press.
+  // KEY3 (GPIO5) is intentionally NOT a wake source (mirrors main.py's
+  // comment: ext1's WAKEUP_ALL_LOW needs all listed pins low at once,
+  // which doesn't suit independent buttons). It still works during
+  // USB-simulated sleep via waitWithButtons().
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)kKey1Pin, 0);
+  // ESP_EXT1_WAKEUP_ALL_LOW is deprecated post-ESP32 (S3 only supports
+  // ANY_LOW); with a single-pin mask the two are equivalent, so this is a
+  // clean substitution, not a behavior change.
+  esp_sleep_enable_ext1_wakeup(1ULL << kKey2Pin, ESP_EXT1_WAKEUP_ANY_LOW);
+  esp_sleep_enable_timer_wakeup((uint64_t)seconds * 1000000ULL);
+  esp_deep_sleep_start();
+}
+
+void checkButtons() {
+  if (digitalRead(kKey1Pin) == LOW) {
+    delay(50);
+    if (digitalRead(kKey1Pin) == LOW) {
+      while (digitalRead(kKey1Pin) == LOW) delay(10);
+      actionPwrCheckin();
+    }
+  }
+  if (digitalRead(kKey2Pin) == LOW) {
+    delay(50);
+    if (digitalRead(kKey2Pin) == LOW) {
+      while (digitalRead(kKey2Pin) == LOW) delay(10);
+      actionToggleOrientation();
+    }
+  }
+  if (digitalRead(kKey3Pin) == LOW) {
+    delay(50);
+    if (digitalRead(kKey3Pin) == LOW) {
+      while (digitalRead(kKey3Pin) == LOW) delay(10);
+      actionKeySkip();
+    }
+  }
+}
+
+void waitWithButtons(uint32_t seconds) {
+  uint32_t end = millis() + seconds * 1000UL;
+  while ((int32_t)(end - millis()) > 0) {
+    checkButtons();
+    delay(50);
+  }
+}
+
+// ---- display ----
+
+void drawMessageScreen(const String lines[], size_t count, const String& orientation) {
+  const char* logoFile =
+      (orientation.indexOf("landscape") >= 0) ? "/picframes_logo_l.bin" : "/picframes_logo_p.bin";
+  uint8_t* buf = (uint8_t*)malloc(kFrameBytes);
+  if (!buf) {
+    Serial.println("drawMessageScreen: OOM allocating frame buffer");
+    return;
+  }
+  File f = LittleFS.open(logoFile, "r");
+  if (f) {
+    f.read(buf, kFrameBytes);
+    f.close();
+  } else {
+    memset(buf, 0x11, kFrameBytes);
+  }
+
+  int scale = 1;
+  int lineH = 13;
+  int totalH = count * lineH;
+  bool isPortrait = orientation.indexOf("portrait") >= 0;
+  if (isPortrait) {
+    int yStart = 600 + (200 - totalH) / 2;
+    for (size_t i = 0; i < count; i++) {
+      DisplayOverlay::renderOutlinedTextLinePortrait(buf, lines[i], yStart + i * lineH, scale);
+    }
+  } else {
+    int yStart = 360 + (120 - totalH) / 2;
+    for (size_t i = 0; i < count; i++) {
+      DisplayOverlay::renderOutlinedTextLine(buf, lines[i], yStart + i * lineH, scale);
+    }
+  }
+  DisplayOverlay::applyBatterySquare(buf, getBatPct());
+
+  const char* outPath = "/msg_screen.bin";
+  File out = LittleFS.open(outPath, "w");
+  if (out) {
+    out.write(buf, kFrameBytes);
+    out.close();
+  }
+  free(buf);
+
+  Epd7in3f epd;
+  epd.displayFile(outPath, orientation);
+  LittleFS.remove(outPath);
+}
+
+void renderAndSleep(const String& imgPath, const String& orientation, uint32_t sleepInterval) {
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+
+  int batPct = getBatPct();
+  bool renderOk = false;
+
+  uint8_t* buf = (uint8_t*)malloc(kFrameBytes);
+  if (!buf) {
+    Serial.println("renderAndSleep: OOM allocating 192KB frame buffer");
+    failReason = "RENDER FAILED: OUT OF MEMORY";
+  } else {
+    File f = LittleFS.open(imgPath, "r");
+    if (!f) {
+      failReason = "RENDER FAILED: CANNOT OPEN IMAGE";
+    } else {
+      f.read(buf, kFrameBytes);
+      f.close();
+
+      int slash = imgPath.lastIndexOf('/');
+      String baseName = (slash >= 0) ? imgPath.substring(slash + 1) : imgPath;
+      if (baseName.endsWith(".bin")) baseName = baseName.substring(0, baseName.length() - 4);
+      if (baseName.endsWith("_l") || baseName.endsWith("_p"))
+        baseName = baseName.substring(0, baseName.length() - 2);
+
+      JsonObject imgCfg = sdCfg["enabled"][baseName];
+      String captionMode = imgCfg["caption_mode"] | "title";
+      String description = imgCfg["description"] | "";
+      bool isPortrait = orientation.indexOf("portrait") >= 0;
+
+      bool aboveCritical = DisplayOverlay::applyBatterySquare(buf, batPct);
+      bool shiftForCritical = (batPct >= 0 && !aboveCritical);
+      DisplayOverlay::applyCaptionOverlay(buf, imgPath, captionMode, description, isPortrait,
+                                          shiftForCritical);
+      if (failReason.length() > 0) {
+        DisplayOverlay::applyStatusOverlay(buf, failReason);
+      }
+
+      const char* tmpPath = "/tmp_render.bin";
+      File out = LittleFS.open(tmpPath, "w");
+      if (out) {
+        out.write(buf, kFrameBytes);
+        out.close();
+        free(buf);
+        buf = nullptr;
+
+        Epd7in3f epd;
+        renderOk = epd.displayFile(tmpPath, orientation);
+        LittleFS.remove(tmpPath);
+        if (renderOk) Serial.println("Display updated.");
+      } else {
+        failReason = "RENDER FAILED: CANNOT WRITE TMP FILE";
+      }
+    }
+    if (buf) free(buf);
+  }
+
+  goToSleep(sleepInterval);
+}
+
+// ---- connected / offline sequences ----
+
+void runOfflineFallback() {
+  Serial.println("Offline -- using /images/ cache.");
+  JsonArray images = sdCfg["images"];
+  int idx = sdCfg["image_index"] | 0;
+  String orient = sdStr("orientation", "landscape");
+  uint32_t sleepInt = sdCfg["sleep_interval"] | 900;
+
+  if (images.size() > 0 && idx < (int)images.size()) {
+    String basename = images[idx].as<String>();
+    String imgPath = resolveImagePath(basename);
+    if (LittleFS.exists(imgPath)) {
+      renderAndSleep(imgPath, orient, sleepInt);
+      return;
+    }
+  }
+  Serial.println("No cached image.");
+  if (!(WiFi.status() == WL_CONNECTED)) {
+    String macNc = macStr;
+    macNc.replace(":", "");
+    String ssid = sdCfg["ssid"] | "";
+    String lines[] = {
+        "WIFI CONNECTION FAILED",
+        "SSID: " + (wifiCfg["ssid"] | String("")),
+        "",
+        "TO RECONFIGURE CONNECT TO WI-FI:",
+        "PicFrame-" + macNc,
+        "THEN VISIT: picframe.setup",
+        "OR: 192.168.4.1",
+    };
+    drawMessageScreen(lines, sizeof(lines) / sizeof(lines[0]), orient);
+
+    WifiSetupData current;
+    current.ssid = wifiCfg["ssid"] | "";
+    current.password = wifiCfg["password"] | "";
+    current.serverUrl = wifiCfg["server_url"] | "https://picframes.treee.house";
+    current.username = wifiCfg["username"] | "";
+    current.token = wifiCfg["token"] | "";
+    WifiManager::runApSetupPortal(macStr, PortalReason::kWifiFailed, current,
+                                   [](const WifiSetupData& d) {
+                                     wifiCfg["ssid"] = d.ssid;
+                                     wifiCfg["password"] = d.password;
+                                     wifiCfg["server_url"] = d.serverUrl;
+                                     wifiCfg["username"] = d.username;
+                                     wifiCfg["token"] = d.token;
+                                     ConfigStore::saveWifiConfig(wifiCfg);
+                                   });
+    delay(500);
+    softReboot();
+    return;
+  }
+
+  String serverHost = wifiCfg["server_url"] | String("https://picframes.treee.house");
+  for (const char* prefix : {"https://", "http://"}) {
+    if (serverHost.startsWith(prefix)) {
+      serverHost = serverHost.substring(strlen(prefix));
+      break;
+    }
+  }
+  String lines[5];
+  size_t n = 0;
+  lines[n++] = "NO IMAGES CACHED";
+  lines[n++] = "";
+  lines[n++] = "TO ADD PICS VISIT:";
+  lines[n++] = serverHost.substring(0, 44);
+  if (failReason.length() > 0) {
+    lines[n++] = "REASON: " + failReason.substring(0, 68);
+  }
+  drawMessageScreen(lines, n, orient);
+  goToSleep(sleepInt);
+}
+
+void runConnectedSequence() {
+  String serverUrl = wifiCfg["server_url"] | String("https://picframes.treee.house");
+  String token = wifiCfg["token"] | String("");
+  String updateVer = sdCfg["update_version"] | String("");
+
+  ApiClient::syncNtp();
+
+  String zipUrl;
+  bool ok = ApiClient::callUpdate(serverUrl, macStr, token, kHwProfile, updateVer, updateVer,
+                                   zipUrl);
+  if (!ok) {
+    failReason = "UPDATE CHECK FAILED: TRANSPORT ERROR";
+    runOfflineFallback();
+    return;
+  }
+  if (zipUrl.length() > 0) {
+    // OTA is not implemented for this compiled-firmware port -- see the
+    // file-level comment. Logged so a checkin against a pending update is
+    // still visible in the serial console.
+    Serial.printf("Update available (NOT APPLIED -- OTA unimplemented): %s\n", zipUrl.c_str());
+  }
+
+  // Registration cascade (ported from boot.py, now run here since there is
+  // no separate boot-stage equivalent in this firmware).
+  {
+    String adminPw = wifiCfg["admin_password"] | String("");
+    String newToken;
+    if (ApiClient::registerWithCascade(serverUrl, macStr, wifiCfg["username"] | String(""),
+                                        token, adminPw, kHwProfile, kResolution, newToken)) {
+      wifiCfg["token"] = newToken;
+      ConfigStore::saveWifiConfig(wifiCfg);
+      token = newToken;
+      Serial.println("Device token updated via registration cascade.");
+    }
+  }
+
+  JsonDocument dcfg;
+  if (!ApiClient::callDailyConfig(serverUrl, macStr, token, sdCfg["update_version"] | String(""),
+                                   dcfg)) {
+    failReason = "CONFIG FAILED";
+    runOfflineFallback();
+    return;
+  }
+  bool wifiChanged = false;
+  for (const char* key : {"landscape_flipped", "portrait_flipped"}) {
+    bool serverVal = dcfg[key] | false;
+    if ((bool)(wifiCfg[key] | false) != serverVal) {
+      wifiCfg[key] = serverVal;
+      wifiChanged = true;
+    }
+  }
+  if (wifiChanged) ConfigStore::saveWifiConfig(wifiCfg);
+  if (!dcfg["debug"].isNull()) sdCfg["debug"] = (bool)dcfg["debug"];
+  sdCfg["last_checkin"] = (uint32_t)time(nullptr);
+  ConfigStore::mergeDeviceConfig(sdCfg, dcfg.as<JsonObjectConst>());
+  ConfigStore::saveDeviceConfig(sdCfg);
+
+  String dailyVer = sdCfg["daily_zip_version"] | String("");
+  int zipResult =
+      ApiClient::callDailyZip(serverUrl, macStr, token, dailyVer, "/images/daily.zip");
+  if (zipResult < 0) {
+    failReason = "ZIP FAILED";
+    runOfflineFallback();
+    return;
+  }
+  if (zipResult == 1) {
+    wipeImages();
+    ZipExtractor::extract("/images/daily.zip", "/images");
+    LittleFS.remove("/images/daily.zip");
+    if (!dcfg["daily_zip_version"].isNull())
+      sdCfg["daily_zip_version"] = dcfg["daily_zip_version"];
+    ConfigStore::saveDeviceConfig(sdCfg);
+  }
+
+  // Every refresh call in main.py sends skip=true, on both the periodic
+  // connected-sequence path and the KEY3 manual-skip path -- there is no
+  // skip=false branch to preserve, confirmed by reading main.py in full.
+  RefreshResult result;
+  int batPct = getBatPct();
+  if (!ApiClient::callRefresh(serverUrl, macStr, token, /*skip=*/true, batPct >= 0, batPct,
+                               result)) {
+    failReason = "REFRESH FAILED";
+    runOfflineFallback();
+    return;
+  }
+  sdCfg["image_index"] = result.imageIndex;
+  sdCfg["orientation"] = result.currentOrientation;
+  sdCfg["sleep_interval"] = result.sleepInterval;
+  ConfigStore::saveDeviceConfig(sdCfg);
+
+  JsonArray images = sdCfg["images"];
+  if (images.size() > 0 && result.imageIndex < (int)images.size()) {
+    String imgPath = resolveImagePath(images[result.imageIndex].as<String>());
+    if (!LittleFS.exists(imgPath)) {
+      failReason = "IMAGE FILE MISSING";
+      runOfflineFallback();
+      return;
+    }
+    renderAndSleep(imgPath, result.currentOrientation, result.sleepInterval);
+  } else {
+    failReason = "PLAYLIST EMPTY";
+    goToSleep(sdCfg["sleep_interval"] | 900);
+  }
+}
+
+void actionPwrCheckin() {
+  Serial.println("KEY1: forced full server check-in");
+  sdCfg["daily_zip_version"] = "";
+  ConfigStore::saveDeviceConfig(sdCfg);
+  if (WiFi.status() != WL_CONNECTED) {
+    String ssid = wifiCfg["ssid"] | String("");
+    String pwd = wifiCfg["password"] | String("");
+    if (ssid.length() > 0) {
+      WifiManager::connectStation(ssid, pwd);
+    }
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    runConnectedSequence();
+  } else {
+    Serial.println("WiFi unavailable for KEY1 check-in -- offline fallback");
+    runOfflineFallback();
+  }
+}
+
+void actionToggleOrientation() {
+  Serial.println("KEY2: toggling orientation");
+  String cur = sdStr("orientation", "landscape");
+  String newOrient;
+  if (cur == "landscape") newOrient = "portrait";
+  else if (cur == "portrait") newOrient = "landscape-upside-down";
+  else if (cur == "landscape-upside-down") newOrient = "portrait-upside-down";
+  else if (cur == "portrait-upside-down") newOrient = "landscape";
+  else newOrient = "landscape";
+
+  sdCfg["orientation"] = newOrient;
+  ConfigStore::saveDeviceConfig(sdCfg);
+  String serverOrient = (newOrient.indexOf("portrait") >= 0) ? "portrait" : "landscape";
+  ApiClient::callChangeOrientation(wifiCfg["server_url"] | String(""), macStr,
+                                    wifiCfg["token"] | String(""), serverOrient);
+  Serial.println("Orientation changed -- rebooting");
+  delay(300);
+  hardReboot();
+}
+
+void actionKeySkip() {
+  Serial.println("KEY3: requesting image skip");
+  ApiClient::syncNtp();
+  RefreshResult result;
+  int batPct = getBatPct();
+  bool ok = ApiClient::callRefresh(wifiCfg["server_url"] | String(""), macStr,
+                                    wifiCfg["token"] | String(""), /*skip=*/true, batPct >= 0,
+                                    batPct, result);
+  if (!ok) {
+    Serial.println("Key skip failed");
+    goToSleep(sdCfg["sleep_interval"] | 900);
+    return;
+  }
+  sdCfg["image_index"] = result.imageIndex;
+  sdCfg["orientation"] = result.currentOrientation;
+  sdCfg["sleep_interval"] = result.sleepInterval;
+  ConfigStore::saveDeviceConfig(sdCfg);
+
+  JsonArray images = sdCfg["images"];
+  if (images.size() > 0 && result.imageIndex < (int)images.size()) {
+    renderAndSleep(resolveImagePath(images[result.imageIndex].as<String>()),
+                   result.currentOrientation, result.sleepInterval);
+  } else {
+    goToSleep(result.sleepInterval);
+  }
+}
+
+}  // namespace
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  Serial.println("--- PicFrame EE04-7in3 v1.0 starting (Arduino port) ---");
+
+  LittleFS.begin(true);
+  ConfigStore::begin();
+
+  pinMode(kKey1Pin, INPUT_PULLUP);
+  pinMode(kKey2Pin, INPUT_PULLUP);
+  pinMode(kKey3Pin, INPUT_PULLUP);
+
+  // ── Deep-sleep wake-cause routing ──────────────────────────────────────
+  esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
+  bool wakeKey1 = false, wakeKey2 = false;
+  if (wakeCause == ESP_SLEEP_WAKEUP_EXT0) {
+    Serial.println("Woken by KEY1 (ext0) -- will run full check-in");
+    wakeKey1 = true;
+  } else if (wakeCause == ESP_SLEEP_WAKEUP_EXT1) {
+    Serial.println("Woken by KEY2 (ext1) -- will toggle orientation");
+    wakeKey2 = true;
+  }
+  // Timer wake (periodic self-advance) intentionally sets neither flag --
+  // it falls through to the normal connected-sequence path below, which
+  // always sends skip=true to /api/refresh (see runConnectedSequence()).
+
+  delay(100);
+  key1Pressed = wakeKey1 || digitalRead(kKey1Pin) == LOW;
+  key2Pressed = wakeKey2 || digitalRead(kKey2Pin) == LOW;
+  key3Pressed = digitalRead(kKey3Pin) == LOW;
+  if (key1Pressed) while (digitalRead(kKey1Pin) == LOW) delay(10);
+  if (key2Pressed) while (digitalRead(kKey2Pin) == LOW) delay(10);
+  if (key3Pressed) while (digitalRead(kKey3Pin) == LOW) delay(10);
+
+  macStr = WifiManager::macAddress();
+  Serial.println("Device MAC: " + macStr);
+
+  ConfigStore::loadWifiConfig(wifiCfg);
+  ConfigStore::loadDeviceConfig(sdCfg);
+
+  if (key1Pressed) { actionPwrCheckin(); return; }
+  if (key2Pressed) { actionToggleOrientation(); return; }
+  if (key3Pressed) { actionKeySkip(); return; }
+
+  String ssid = wifiCfg["ssid"] | String("");
+  if (ssid.length() == 0) {
+    Serial.println("No WiFi credentials -- starting AP.");
+    String macNc = macStr;
+    macNc.replace(":", "");
+    String orientation = sdCfg["orientation"] | String("landscape");
+    String lines[] = {
+        "PICFRAME ONBOARDING",
+        "CONNECT TO WI-FI: PicFrame-" + macNc,
+        "THEN VISIT: picframe.setup",
+        "OR: 192.168.4.1",
+    };
+    drawMessageScreen(lines, sizeof(lines) / sizeof(lines[0]), orientation);
+
+    WifiSetupData current;
+    WifiManager::runApSetupPortal(macStr, PortalReason::kSetup, current,
+                                   [](const WifiSetupData& d) {
+                                     wifiCfg["ssid"] = d.ssid;
+                                     wifiCfg["password"] = d.password;
+                                     wifiCfg["server_url"] = d.serverUrl;
+                                     wifiCfg["username"] = d.username;
+                                     wifiCfg["token"] = d.token;
+                                     ConfigStore::saveWifiConfig(wifiCfg);
+                                   });
+    delay(500);
+    softReboot();
+    return;
+  }
+
+  bool connected = WifiManager::connectStation(ssid, wifiCfg["password"] | String(""));
+  if (!connected) {
+    Serial.println("WiFi not connected -- offline fallback.");
+    failReason = "WIFI FAILED: " + ssid;
+    runOfflineFallback();
+    return;
+  }
+
+  String serverUrl = wifiCfg["server_url"] | String("https://picframes.treee.house");
+  bool reachable = false;
+  bool authFailed = false;
+  {
+    HTTPClient http;
+    String url = serverUrl + "/api/update?hw=" + kHwProfile + "&version=0";
+    if (http.begin(url)) {
+      int status = http.GET();
+      if (status == 403 || status == 401) {
+        authFailed = true;
+      } else if (status > 0) {
+        reachable = true;
+      } else {
+        failReason = "SERVER UNREACHABLE";
+      }
+      http.end();
+    } else {
+      failReason = "SERVER UNREACHABLE";
+    }
+  }
+
+  if (!reachable || authFailed) {
+    String ip = WiFi.localIP().toString();
+    String hostname = "picframe-" + macStr.substring(macStr.length() - 8);
+    hostname.replace(":", "");
+    hostname.toLowerCase();
+    String orientation = sdCfg["orientation"] | String("landscape");
+    String msg = authFailed ? "INVALID USERNAME/PASSWORD" : "CANNOT REACH SERVER";
+    String lines[] = {
+        msg,
+        serverUrl.substring(0, 44),
+        "",
+        "TO RECONFIGURE VISIT:",
+        "http://" + ip + "/",
+        "http://" + hostname + ".local/",
+    };
+    drawMessageScreen(lines, sizeof(lines) / sizeof(lines[0]), orientation);
+
+    WifiSetupData current;
+    current.serverUrl = serverUrl;
+    current.username = wifiCfg["username"] | String("");
+    current.token = wifiCfg["token"] | String("");
+    WifiManager::runStaReconfigurePortal(macStr, current, [](const WifiSetupData& d) {
+      wifiCfg["server_url"] = d.serverUrl;
+      wifiCfg["username"] = d.username;
+      wifiCfg["token"] = d.token;
+      ConfigStore::saveWifiConfig(wifiCfg);
+    });
+    hardReboot();
+    return;
+  }
+
+  runConnectedSequence();
+}
+
+void loop() {
+  // Every code path in setup() ends in a deep sleep, reboot, or a blocking
+  // portal loop -- mirroring main.py's script-style (non-looping) control
+  // flow. loop() is never reached in normal operation.
+}
