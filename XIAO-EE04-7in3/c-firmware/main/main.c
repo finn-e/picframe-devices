@@ -441,7 +441,13 @@ void app_main(void) {
         return; // esp_restart() above never returns, but keep the flow explicit
     }
 
-    if (strlen(wifi_cfg.ssid) == 0) {
+    // KEY3 held at cold boot forces the setup portal even when WiFi is
+    // already configured and would connect fine — mirrors PhotoPainter's
+    // BOOT-button force_portal, and gives a recovery path (e.g. wrong
+    // server URL, moved to new WiFi network) without wiping config over USB.
+    bool force_portal = (cause == ESP_SLEEP_WAKEUP_UNDEFINED) && key3_pressed;
+
+    if (force_portal || strlen(wifi_cfg.ssid) == 0) {
         char ap_name[64];
         snprintf(ap_name, sizeof(ap_name), "PicFrame-%s", mac_str);
         const char *lines[] = {
