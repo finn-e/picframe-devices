@@ -2,6 +2,7 @@
 #define CONFIG_STORE_H
 
 #include <stdbool.h>
+#include <stddef.h>
 
 #define APP_MAX_SSID_LEN  64
 #define APP_MAX_PASS_LEN  64
@@ -29,7 +30,19 @@ typedef struct {
     // We can parse or update the JSON directly when calling API configs
 } sd_config_t;
 
-bool config_init_fs(void); // Mount SPIFFS and SD card
+// Board-specific data-storage backend hook. Mounts whatever holds the
+// "data" partition (playlist/orientation config + downloaded image .bin
+// files) and writes its VFS mount point into base_path_out (e.g. "/sd" or
+// "/spiffs"). config_store.c provides a weak default implementation that
+// mounts an SD card via SDMMC (PhotoPainter's original behavior, pins
+// hardcoded there); boards with no SD card (e.g. XIAO-EE04, flash-only)
+// should provide a strong override elsewhere in their own firmware that
+// mounts/re-uses an internal-flash filesystem instead. This keeps
+// config_store's file-based API (config_load_sd/config_save_sd) unchanged
+// across storage backends.
+bool board_mount_data_storage(char *base_path_out, size_t base_path_len);
+
+bool config_init_fs(void); // Mount SPIFFS and data storage (SD card or board override)
 bool config_load_wifi(app_wifi_config_t *cfg);
 bool config_save_wifi(const app_wifi_config_t *cfg);
 bool config_load_sd(sd_config_t *cfg);

@@ -12,32 +12,20 @@
 static const char *TAG = "ConfigStore";
 
 #define SPIFFS_BASE_PATH "/spiffs"
-#define SD_BASE_PATH     "/sd"
 
 #define WIFI_CONFIG_PATH "/spiffs/wifi_config.json"
-#define SD_CONFIG_PATH   "/sd/config.json"
 
 static bool spiffs_mounted = false;
 static bool sd_mounted = false;
+static char data_base_path[32] = "/sd";
 
-bool config_init_fs(void) {
-    // 1. Mount SPIFFS
-    esp_vfs_spiffs_conf_t spiffs_conf = {
-        .base_path = SPIFFS_BASE_PATH,
-        .partition_label = "storage",
-        .max_files = 5,
-        .format_if_mount_failed = true
-    };
-    esp_err_t ret = esp_vfs_spiffs_register(&spiffs_conf);
-    if (ret != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to mount SPIFFS (%s)", esp_err_to_name(ret));
-    } else {
-        spiffs_mounted = true;
-        ESP_LOGI(TAG, "SPIFFS mounted successfully");
-    }
-
-    // 2. Mount SD Card via SDMMC
-    ESP_LOGI(TAG, "Initializing SD card via SDMMC...");
+// Default data-storage backend: SD card via SDMMC, 4-bit bus, pins as wired
+// on the PhotoPainter board. Boards without an SD card (XIAO-EE04 etc)
+// override this symbol strongly elsewhere in their own firmware sources —
+// the linker prefers the strong definition, so this weak one (and its SDMMC
+// pin hardcoding) only ever executes for boards that don't provide one.
+__attribute__((weak)) bool board_mount_data_storage(char *base_path_out, size_t base_path_len) {
+    ESP_LOGI(TAG, "Initializing SD card via SDMMC (default backend)...");
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.flags = SDMMC_HOST_FLAG_4BIT;
 
@@ -57,14 +45,41 @@ bool config_init_fs(void) {
     };
 
     sdmmc_card_t *card;
-    ret = esp_vfs_fat_sdmmc_mount(SD_BASE_PATH, &host, &slot_config, &mount_config, &card);
+    esp_err_t ret = esp_vfs_fat_sdmmc_mount("/sd", &host, &slot_config, &mount_config, &card);
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "Failed to mount SD card (%s)", esp_err_to_name(ret));
-    } else {
-        sd_mounted = true;
-        ESP_LOGI(TAG, "SD card mounted successfully");
-        sdmmc_card_print_info(stdout, card);
+        strncpy(base_path_out, "/sd", base_path_len - 1);
+        return false;
     }
+
+    ESP_LOGI(TAG, "SD card mounted successfully");
+    sdmmc_card_print_info(stdout, card);
+    strncpy(base_path_out, "/sd", base_path_len - 1);
+    return true;
+}
+
+bool config_init_fs(void) {
+    // 1. Mount SPIFFS
+    esp_vfs_spiffs_conf_t spiffs_conf = {
+        .base_path = SPIFFS_BASE_PATH,
+        .partition_label = "storage",
+        .max_files = 5,
+        .format_if_mount_failed = true
+    };
+    esp_err_t ret = esp_vfs_spiffs_register(&spiffs_conf);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to mount SPIFFS (%s)", esp_err_to_name(ret));
+    } else {
+        spiffs_mounted = true;
+        ESP_LOGI(TAG, "SPIFFS mounted successfully");
+    }
+
+    // 2. Mount board-specific data storage (SD card by default; boards with
+    // no SD card provide their own strong override of board_mount_data_storage)
+    char base[32] = "/sd";
+    sd_mounted = board_mount_data_storage(base, sizeof(base));
+    strncpy(data_base_path, base, sizeof(data_base_path) - 1);
+    data_base_path[sizeof(data_base_path) - 1] = '\0';
 
     return spiffs_mounted;
 }
@@ -163,7 +178,9 @@ bool config_load_sd(sd_config_t *cfg) {
     cfg->image_index = 0;
 
     if (!sd_mounted) return false;
-    char *buf = read_file_to_buf(SD_CONFIG_PATH);
+    char sd_config_path[64];
+    snprintf(sd_config_path, sizeof(sd_config_path), "%s/config.json", data_base_path);
+    char *buf = read_file_to_buf(sd_config_path);
     if (!buf) return false;
 
     cJSON *json = cJSON_Parse(buf);
@@ -204,8 +221,10 @@ static void json_set_number(cJSON *object, const char *name, double value) {
 
 bool config_save_sd(const sd_config_t *cfg) {
     if (!sd_mounted) return false;
+    char sd_config_path[64];
+    snprintf(sd_config_path, sizeof(sd_config_path), "%s/config.json", data_base_path);
     cJSON *json = NULL;
-    char *buf = read_file_to_buf(SD_CONFIG_PATH);
+    char *buf = read_file_to_buf(sd_config_path);
     if (buf) {
         json = cJSON_Parse(buf);
         free(buf);
@@ -223,7 +242,7 @@ bool config_save_sd(const sd_config_t *cfg) {
     cJSON_Delete(json);
     if (!str) return false;
 
-    FILE *f = fopen(SD_CONFIG_PATH, "w");
+    FILE *f = fopen(sd_config_path, "w");
     if (!f) {
         free(str);
         return false;

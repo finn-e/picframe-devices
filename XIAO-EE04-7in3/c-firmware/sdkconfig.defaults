@@ -1,0 +1,51 @@
+CONFIG_IDF_TARGET="esp32s3"
+
+# Flash settings — Seeed XIAO ESP32-S3-Plus on EE04 board, 16MB flash
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+
+# No SD card / no PMIC on this board — plain N16R8-style PSRAM config.
+# (XIAO ESP32-S3-Plus carries Octal PSRAM like PhotoPainter; keep the same
+# octal-mode settings PhotoPainter needed to avoid a PSRAM ID read error.)
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_TYPE_AUTO=y
+CONFIG_SPIRAM_SIZE=-1
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_BOOT_OUTER_RAM_DELAY=y
+
+# Partition Table
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
+
+# No factory partition — ota_0/ota_1 only. esptool needs to know which
+# offset to write the initial image; app is targeted at ota_0 by our own
+# build/flash instructions since this table starts app partitions at ota_0.
+
+# CPU Frequency
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+# HTTP Client and TLS
+CONFIG_ESP_HTTP_CLIENT_ENABLE_HTTPS=y
+CONFIG_MBEDTLS_ASYMMETRIC_CONTENT_LEN=y
+
+# Power Management
+CONFIG_PM_ENABLE=y
+CONFIG_PM_DFS_INIT_SETTINGS=y
+
+# FatFS — kept for consistency with shared component even though this board
+# has no SD card; SPIFFS is used exclusively for storage.
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=255
+
+# FreeRTOS clock hz
+CONFIG_FREERTOS_HZ=1000
+
+# HTTP server — default 512-byte request-header buffer is too small for
+# real-world captive-portal probes (mobile browsers' Sec-Fetch-*/sec-ch-ua/
+# etc headers routinely exceed it), causing httpd to reject the whole
+# request with "header fields are too long".
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048
