@@ -3,6 +3,7 @@
 #include <LittleFS.h>
 #include <rom/miniz.h>
 
+namespace XiaoCommon {
 namespace ZipExtractor {
 
 namespace {
@@ -134,3 +135,4 @@ bool extract(const char* zipPath, const char* destDir) {
 }
 
 }  // namespace ZipExtractor
+}  // namespace XiaoCommon

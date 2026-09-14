@@ -13,6 +13,7 @@
 
 #include <Arduino.h>
 
+namespace XiaoCommon {
 namespace ZipExtractor {
 
 // Extracts every file entry in `zipPath` into `destDir` (creating
@@ -24,3 +25,4 @@ namespace ZipExtractor {
 bool extract(const char* zipPath, const char* destDir);
 
 }  // namespace ZipExtractor
+}  // namespace XiaoCommon

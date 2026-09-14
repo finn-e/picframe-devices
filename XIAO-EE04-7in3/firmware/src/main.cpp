@@ -29,7 +29,7 @@
 #include "display_overlay.h"
 #include "epd.h"
 #include "wifi_manager.h"
-#include "zip_extractor.h"
+#include "zip_extractor.h"  // now provided by xiao-common (XiaoCommon::ZipExtractor)
 
 using namespace XiaoCommon;
 

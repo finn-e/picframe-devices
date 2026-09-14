@@ -17,10 +17,12 @@
 //     onto a MicroPython filesystem. No C++ equivalent exists here --
 //     ApiClient::callUpdate() is still called and logged, but a returned
 //     zip URL is not downloaded/applied.
-//   - unzip.extract_zip() for daily.zip: xiao-common has no zip decoder.
-//     ApiClient::callDailyZip() downloads the archive but it is not
-//     extracted; this is the biggest parity gap versus the MicroPython
-//     build (new images never land) and fails soft into offline fallback.
+//   - (formerly) unzip.extract_zip() for daily.zip -- now ported via
+//     XiaoCommon::ZipExtractor (promoted from XIAO-EE04-7in3's
+//     zip_extractor.{h,cpp} into xiao-common, since it's pure zip/deflate
+//     decompression with no board-specific code). ApiClient::callDailyZip()
+//     downloads the archive and ZipExtractor::extract() unpacks it into
+//     /images, mirroring main.py's wipe_images() + extract_zip() call.
 //   - hard_reboot() (WDT-forced) and soft_reboot() both collapse to
 //     esp_restart() -- there is no meaningful WDT-vs-soft distinction on
 //     this Arduino core for our purposes.
@@ -41,6 +43,7 @@
 #include "display_overlay.h"
 #include "epd.h"
 #include "wifi_manager.h"
+#include "zip_extractor.h"
 
 using XiaoCommon::ApiClient;
 using XiaoCommon::Battery;
@@ -49,6 +52,7 @@ using XiaoCommon::PortalReason;
 using XiaoCommon::RefreshResult;
 using XiaoCommon::WifiManager;
 using XiaoCommon::WifiSetupData;
+namespace ZipExtractor = XiaoCommon::ZipExtractor;
 
 namespace {
 
@@ -275,12 +279,15 @@ void runConnectedSequence() {
   ConfigStore::mergeDeviceConfig(sdCfg, dcfg.as<JsonObjectConst>());
   ConfigStore::saveDeviceConfig(sdCfg);
 
-  // daily.zip: downloaded but not extracted (see file header) -- new
-  // images will not appear on-device until an unzip implementation lands.
+  // daily.zip: downloaded and extracted into /images (mirrors main.py's
+  // wipe_images() + extract_zip('/images/daily.zip', '/images')).
   String dailyVer = sdCfg["daily_zip_version"] | "";
   int zipResult = ApiClient::callDailyZip(serverUrl, macStr, token, dailyVer, "/images/daily.zip");
   if (zipResult == 1) {
-    Serial.println("daily.zip downloaded but NOT extracted (unzip not ported) -- ignoring.");
+    wipeImages();
+    if (!ZipExtractor::extract("/images/daily.zip", "/images")) {
+      Serial.println("daily.zip extraction failed.");
+    }
     LittleFS.remove("/images/daily.zip");
   } else if (zipResult < 0) {
     failReason = "ZIP FAILED";
