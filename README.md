@@ -6,9 +6,17 @@ Hardware targets:
 
 | Directory | Board | Panel | Notes |
 |-----------|-------|-------|-------|
-| `ESP32-S3-PhotoPainter/` | Waveshare ESP32-S3-PhotoPainter | 7.3" 6-color Spectra, 800×480 | SD card + AXP2101 PMIC |
 | `XIAO-EE04-7in3/` | Seeed EE04 e-paper display board (XIAO ESP32-S3-Plus MCU) | 7.3" Spectra 6, 800×480 | No SD, no PMIC — images cached in `/images/` on internal flash |
-| `XIAO-EE04-13in3/` | Seeed EE04 e-paper display board (XIAO ESP32-S3-Plus MCU) | 13.3" Spectra 6, 1200×1600 dual-controller | Server-side 1200×1600 asset pipeline not implemented yet |
+| `XIAO-EE04-13in3/` | Seeed EE02 e-paper display board (XIAO ESP32-S3-Plus MCU) | 13.3" Spectra 6, 1200×1600 dual-controller | |
+
+The Waveshare ESP32-S3-PhotoPainter board was removed from this repo — it's
+been repurposed for something else and is no longer part of the picframes
+fleet.
+
+A fresh Arduino/PlatformIO rewrite of both boards above is in progress
+(`xiao-common/` + a `firmware/` subdir per board) alongside the MicroPython
+firmware documented below, which remains the deployed/working version until
+the rewrite is verified on hardware.
 
 ## Repository Structure
 
@@ -19,9 +27,12 @@ picframe-devices/
 │   ├── config.py               # Flash/SD config architecture
 │   ├── display_overlay.py      # Battery indicator, branding overlays
 │   └── update.py               # OTA update handler
-├── ESP32-S3-PhotoPainter/      # Board-specific firmware (see table above;
-├── XIAO-EE04-7in3/             #   each dir carries its own boot.py, main.py,
-├── XIAO-EE04-13in3/            #   epd.py, api.py, config.py, unzip.py)
+├── XIAO-EE04-7in3/             # Board-specific firmware (see table above;
+├── XIAO-EE04-13in3/            #   each dir carries its own boot.py, main.py,
+│                                #   epd.py, api.py, config.py, unzip.py)
+├── xiao-common/                # Shared Arduino/PlatformIO library for the
+│                                #   in-progress C++ rewrite (WiFi, API
+│                                #   client, config, battery)
 ├── deploy_xiao.py              # USB deploy of XIAO-EE04-7in3/ via mpremote
 ├── tools/
 │   ├── convert_assets.py       # Image → 4-binary-permutation converter
@@ -90,11 +101,11 @@ truncated passwords are fixed as of 2026-07-04.
 
 | Button | Action |
 |--------|--------|
-| **BOOT** (GPIO 0) | Cycle orientation (landscape ↔ portrait + flipped variants). Writes to SD config. Notifies `/change-orientation`. |
-| **KEY** (GPIO 4) | Skip to next image. Calls `/refresh` with `skip=true`. |
-| **PWR** (GPIO 5) | Force reboot. |
+| **KEY1** (GPIO 2) | Full server check-in (wakes via ext0 from deep sleep). |
+| **KEY2** (GPIO 3) | Toggle orientation (wakes via ext1 from deep sleep). |
+| **KEY3** (GPIO 5) | Skip to next image. Calls `/refresh` with `skip=true`. No deep-sleep wake source — awake-only. |
 
-Hold **BOOT** or **KEY** at power-on to trigger orientation toggle or image skip immediately.
+Hold a button at power-on to trigger its action immediately.
 
 ## Asset Converter
 
@@ -118,7 +129,7 @@ Outputs:
 ## Installer
 
 ```bash
-python tools/install.py --hw ESP32-S3-PhotoPainter --port /dev/ttyACM0
+python tools/install.py --hw XIAO-EE04-7in3 --port /dev/ttyACM0
 ```
 
 Fetches the latest GitHub release for the specified hardware profile and flashes it via `mpremote`.
@@ -126,7 +137,7 @@ Fetches the latest GitHub release for the specified hardware profile and flashes
 ## Initial Device Setup
 
 1. Flash MicroPython firmware to the device.
-2. Copy files from `ESP32-S3-PhotoPainter/` and `generic/` to the device root using `mpremote` or the installer.
+2. Copy files from the board's directory (e.g. `XIAO-EE04-7in3/`) and `generic/` to the device root using `mpremote` or the installer.
 3. Power on — device shows setup screen and broadcasts `PicFrame-<MAC>` WiFi AP.
 4. Connect to the AP and navigate to `http://picframe.setup/`.
 5. Enter WiFi credentials, server URL, username, and password.

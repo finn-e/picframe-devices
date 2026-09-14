@@ -3,7 +3,7 @@
 # FILE VERSION: 2.0.0
 # DESCRIPTION: Cross-platform installer. Fetches latest GitHub release
 #              for the given hardware profile and flashes via mpremote.
-# Usage: python install.py --hw ESP32-S3-PhotoPainter --port /dev/ttyACM0
+# Usage: python install.py --hw XIAO-EE04-7in3 --port /dev/ttyACM0
 # ==========================================
 import argparse, sys, os, subprocess, tempfile, zipfile, json
 from urllib import request as urllib_request
@@ -42,7 +42,7 @@ def flash(zip_path, port):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument('--hw',   default='ESP32-S3-PhotoPainter')
+    p.add_argument('--hw',   default='XIAO-EE04-7in3')
     p.add_argument('--port', default='/dev/ttyACM0')
     args = p.parse_args()
     ver, url = get_latest_asset(args.hw)

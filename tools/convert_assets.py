@@ -2,7 +2,7 @@
 # ==========================================
 # FILE VERSION: 2.0.0
 # DESCRIPTION: Convert landscape/portrait source images into 4 binary
-#              permutations for the ESP32-S3-PhotoPainter 6-color display.
+#              permutations for the picframes 6-color Spectra e-paper boards.
 # Usage:
 #   pip install pillow numpy
 #   python convert_assets.py -l landscape.jpg -p portrait.jpg -n name [-o output_dir]
