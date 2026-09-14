@@ -32,32 +32,42 @@ String devIdFromMac(const String& mac) {
   return nc.length() >= 8 ? nc.substring(nc.length() - 8) : nc;
 }
 
+// Light theme, plain solid colors/borders only — no backdrop-filter, no
+// gradient text-clip, no external font @import, no translucent (rgba) card
+// backgrounds. Captive-portal mini-browsers (Android's "Sign in to network"
+// webview, iOS's CNA popup) run with no internet route yet and have shaky
+// support for that CSS — a translucent dark-glass card renders broken/
+// illegible on-device even though it looks fine in a normal desktop
+// browser. This bit us once already on PhotoPainter's firmware; don't
+// reintroduce it here.
 const char* kSetupHtmlTemplate =
     "<!DOCTYPE html><html><head>"
     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
     "<title>PicFrame Setup</title>"
     "<style>*{box-sizing:border-box;margin:0;padding:0}"
-    "body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;"
+    "body{font-family:-apple-system,system-ui,sans-serif;background:#f1f5f9;color:#1e293b;"
     "min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}"
-    ".card{background:rgba(30,41,59,.8);border:1px solid rgba(255,255,255,.08);padding:32px;"
-    "border-radius:20px;width:100%;max-width:440px}"
-    "h2{font-weight:700;font-size:1.7rem;margin-bottom:6px;text-align:center;color:#67e8f9}"
+    ".card{background:#ffffff;border:1px solid #e2e8f0;padding:32px;"
+    "border-radius:16px;width:100%;max-width:440px;box-shadow:0 4px 16px rgba(15,23,42,.08)}"
+    "h2{font-weight:700;font-size:1.6rem;margin-bottom:6px;text-align:center;color:#0891b2}"
     ".sub{text-align:center;color:#64748b;font-size:.85rem;margin-bottom:20px}"
-    ".err{color:#fca5a5;background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.2);"
+    ".err{color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;"
     "padding:10px;border-radius:8px;margin-bottom:14px;font-size:.82rem;text-align:center}"
-    "label{display:block;font-size:.82rem;color:#94a3b8;margin-bottom:4px;font-weight:500}"
+    "label{display:block;font-size:.82rem;color:#475569;margin-bottom:4px;font-weight:600}"
     ".ig{margin-bottom:14px}"
     "input[type=text],input[type=password]{width:100%;padding:10px 12px;"
-    "background:rgba(15,23,42,.6);border:1px solid rgba(255,255,255,.1);"
-    "border-radius:8px;color:#fff;font-size:.92rem}"
+    "background:#f8fafc;border:1px solid #cbd5e1;"
+    "border-radius:8px;color:#1e293b;font-size:.92rem}"
+    "input[type=text]:focus,input[type=password]:focus{outline:none;border-color:#0891b2}"
     "input[type=submit]{width:100%;padding:12px;border:none;border-radius:9px;"
     "background:#0891b2;color:#fff;font-size:.97rem;font-weight:600;"
     "cursor:pointer;margin-top:4px}"
-    ".notice{background:rgba(99,102,241,.12);border:1px solid rgba(99,102,241,.3);"
-    "border-radius:10px;padding:12px;font-size:.82rem;margin-bottom:20px;color:#a5b4fc}"
+    ".notice{background:#ecfeff;border:1px solid #a5f3fc;"
+    "border-radius:10px;padding:12px;font-size:.82rem;margin-bottom:20px;color:#0e7490;"
+    "line-height:1.5}"
     "</style></head><body><div class=\"card\">"
     "<h2>PicFrame Setup</h2>"
-    "<div class=\"sub\">Device ID: %DEVID% | MAC: %MAC%</div>"
+    "<div class=\"sub\">Device ID: %DEVID% &nbsp;|&nbsp; MAC: %MAC%</div>"
     "%ERR%"
     "<div class=\"notice\">Enter your Wi-Fi credentials and PicFrames server details.</div>"
     "<form method=\"POST\" action=\"/save\">"
@@ -79,25 +89,26 @@ const char* kReconfigHtmlTemplate =
     "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
     "<title>PicFrame Reconfigure</title>"
     "<style>*{box-sizing:border-box;margin:0;padding:0}"
-    "body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;"
+    "body{font-family:-apple-system,system-ui,sans-serif;background:#f1f5f9;color:#1e293b;"
     "min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}"
-    ".card{background:rgba(30,41,59,.8);border:1px solid rgba(255,255,255,.08);padding:32px;"
-    "border-radius:20px;width:100%;max-width:440px}"
-    "h2{font-weight:700;font-size:1.7rem;margin-bottom:6px;text-align:center;color:#67e8f9}"
+    ".card{background:#ffffff;border:1px solid #e2e8f0;padding:32px;"
+    "border-radius:16px;width:100%;max-width:440px;box-shadow:0 4px 16px rgba(15,23,42,.08)}"
+    "h2{font-weight:700;font-size:1.6rem;margin-bottom:6px;text-align:center;color:#0891b2}"
     ".sub{text-align:center;color:#64748b;font-size:.85rem;margin-bottom:20px}"
-    "label{display:block;font-size:.82rem;color:#94a3b8;margin-bottom:4px;font-weight:500}"
+    "label{display:block;font-size:.82rem;color:#475569;margin-bottom:4px;font-weight:600}"
     ".ig{margin-bottom:14px}"
     "input[type=text],input[type=password]{width:100%;padding:10px 12px;"
-    "background:rgba(15,23,42,.6);border:1px solid rgba(255,255,255,.1);"
-    "border-radius:8px;color:#fff;font-size:.92rem}"
+    "background:#f8fafc;border:1px solid #cbd5e1;"
+    "border-radius:8px;color:#1e293b;font-size:.92rem}"
+    "input[type=text]:focus,input[type=password]:focus{outline:none;border-color:#0891b2}"
     "input[type=submit]{width:100%;padding:12px;border:none;border-radius:9px;"
     "background:#0891b2;color:#fff;font-size:.97rem;font-weight:600;"
     "cursor:pointer;margin-top:4px}"
-    ".notice{background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.3);"
-    "border-radius:10px;padding:12px;font-size:.82rem;margin-bottom:20px;color:#fca5a5}"
+    ".notice{color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;"
+    "border-radius:10px;padding:12px;font-size:.82rem;margin-bottom:20px;line-height:1.5}"
     "</style></head><body><div class=\"card\">"
     "<h2>PicFrame</h2>"
-    "<div class=\"sub\">Device: %DEVID% | IP: %IP%</div>"
+    "<div class=\"sub\">Device: %DEVID% &nbsp;|&nbsp; IP: %IP%</div>"
     "<div class=\"notice\">Cannot reach the PicFrames server. Update your server details below.</div>"
     "<form method=\"POST\" action=\"/save\">"
     "<div class=\"ig\"><label>PicFrames Server URL</label>"
@@ -123,7 +134,20 @@ String renderTemplate(const char* tmpl, const TemplateVar* replacements, size_t 
   return out;
 }
 
-const char* kSavedResponseHtml = "<html><body><h2>Saved! Rebooting...</h2></body></html>";
+const char* kSavedResponseHtml =
+    "<!DOCTYPE html><html><head>"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+    "<title>PicFrame Setup</title>"
+    "<style>*{box-sizing:border-box;margin:0;padding:0}"
+    "body{font-family:-apple-system,system-ui,sans-serif;background:#f1f5f9;color:#1e293b;"
+    "min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}"
+    ".card{background:#ffffff;border:1px solid #e2e8f0;padding:32px;border-radius:16px;"
+    "width:100%;max-width:440px;box-shadow:0 4px 16px rgba(15,23,42,.08);text-align:center}"
+    "h2{font-weight:700;font-size:1.4rem;color:#0891b2;margin-bottom:6px}"
+    ".sub{color:#64748b;font-size:.85rem}"
+    "</style></head><body><div class=\"card\">"
+    "<h2>Saved!</h2><div class=\"sub\">Rebooting and connecting&hellip;</div>"
+    "</div></body></html>";
 
 }  // namespace
 
