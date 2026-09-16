@@ -43,6 +43,12 @@ void OtaUpdater::checkAndApply(const String& serverUrl, const String& mac, const
   // visible on serial before anything else happens.
   httpUpdate.rebootOnUpdate(false);
 
+  // GitHub release-asset download URLs are always a 302 redirect to
+  // objects.githubusercontent.com — HTTPUpdate does NOT follow redirects by
+  // default (its handleUpdate() treats a 302 as "Wrong HTTP Code" and
+  // aborts). Every real firmware download will hit this, not just a fluke.
+  httpUpdate.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
+
   // Match ApiClient::beginRequest()'s TLS trust model exactly: certificate
   // verification disabled for https, since neither board ships a CA store
   // (mirrors the MicroPython urequests behavior these ports replace).
