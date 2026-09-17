@@ -81,6 +81,11 @@ bool ApiClient::callDailyConfig(const String& serverUrl, const String& mac, cons
   makeHeaders(http, mac, token, fwVersion);
   int code = http.GET();
   if (code != 200) {
+    // Kept permanently: a non-200 here (usually a bad/stale device token)
+    // is otherwise indistinguishable from any other "CONFIG FAILED" cause
+    // on the panel's REASON line.
+    Serial.printf("[daily-config] GET %s -> HTTP %d, body: %s\n", url.c_str(), code,
+                  http.getString().c_str());
     http.end();
     return false;
   }
@@ -239,10 +244,23 @@ bool tryRegisterAttempt(const String& serverUrl, const String& mac, const String
   serializeJson(payload, body);
 
   int code = http.POST(body);
-  JsonDocument respDoc;
-  DeserializationError err = deserializeJson(respDoc, http.getStream());
+  String respBody = http.getString();
   http.end();
-  if (err != DeserializationError::Ok) return false;
+
+  // Kept permanently (not just for the initial hardware bring-up): this is
+  // the only POST in the whole boot sequence, and a silent failure here is
+  // indistinguishable from "no update available" everywhere else without
+  // it. Cheap (one line, only on this call) and it's what surfaced the
+  // stack-overflow bug below during the first real-hardware test.
+  Serial.printf("[register] POST %s -> HTTP %d, body: %s\n", url.c_str(), code,
+                respBody.c_str());
+
+  JsonDocument respDoc;
+  DeserializationError err = deserializeJson(respDoc, respBody);
+  if (err != DeserializationError::Ok) {
+    Serial.printf("[register] JSON parse failed: %s\n", err.c_str());
+    return false;
+  }
   if (code != 200 || !respDoc["error"].isNull()) return false;
   if (respDoc["token"].is<const char*>()) {
     outToken = respDoc["token"].as<const char*>();

@@ -379,12 +379,16 @@ void runConnectedSequence() {
   {
     String adminPw = wifiCfg["admin_password"] | String("");
     String newToken;
+    Serial.printf("[register] username=%s storedToken.len=%d adminPassword.len=%d\n",
+                  (wifiCfg["username"] | String("")).c_str(), token.length(), adminPw.length());
     if (ApiClient::registerWithCascade(serverUrl, macStr, wifiCfg["username"] | String(""),
                                         token, adminPw, kHwProfile, kResolution, newToken)) {
       wifiCfg["token"] = newToken;
       ConfigStore::saveWifiConfig(wifiCfg);
       token = newToken;
       Serial.println("Device token updated via registration cascade.");
+    } else {
+      Serial.println("[register] cascade returned false -- no new token persisted");
     }
   }
 
