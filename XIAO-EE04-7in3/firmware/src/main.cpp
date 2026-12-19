@@ -3,16 +3,18 @@
 // cascade). Flow: check WiFi -> check server -> /api/update -> register ->
 // /api/daily-config -> /api/daily-zip -> /api/refresh -> render -> sleep.
 // Falls back to AP captive portal when WiFi/server is unreachable.
-// Buttons: KEY1(GPIO2)=check-in, KEY2(GPIO3)=orientation, KEY3(GPIO5)=skip.
+// Buttons (board order: Power switch, RST, KEY3, KEY2, KEY1, USB-C):
+//   RST          = normal boot / full check-in
+//   KEY1 (GPIO2) = next photo (fast skip; ext0 wake)
+//   KEY2 (GPIO3) = toggle orientation (ext1 wake)
+//   KEY3 (GPIO5) = hold ~3s for Wi-Fi setup portal (ext1 wake)
 //
 // Judgment calls / known gaps vs. the MicroPython original -- see the
 // final report for the full list:
 //  - OTA firmware update: handled by XiaoCommon::OtaUpdater (kind=bin).
-//  - Holding KEY3 at boot (or while tapping KEY1/KEY2 to wake) forces the
+//  - Holding KEY3 for ~3s (at boot, or waking from sleep) forces the
 //    Wi-Fi setup portal, even when cached images exist.
-//  - ESP32-S3 ext0/ext1 wakeup mapped 1:1 to KEY1/KEY2 as in the Python;
-//    verified against esp_sleep.h that ext0 is supported on S3's RTC IO
-//    (GPIO2/3 are both within the RTC-capable range).
+//  - All three keys wake from deep sleep independently (ext0 + ext1 ANY_LOW).
 // ==========================================================================
 
 #include <Arduino.h>
@@ -39,9 +41,10 @@ using namespace XiaoCommon;
 
 namespace {
 
-constexpr int kKey1Pin = 2;  // full server check-in
+constexpr int kKey1Pin = 2;  // next photo (fast skip)
 constexpr int kKey2Pin = 3;  // toggle orientation
-constexpr int kKey3Pin = 5;  // skip to next image
+constexpr int kKey3Pin = 5;  // hold ~3s: Wi-Fi setup portal
+constexpr uint32_t kWifiSetupHoldMs = 2500;
 constexpr const char* kHwProfile = "Seeed-EE04-Spectra6-7in3";
 constexpr const char* kResolution = "800x480";
 constexpr size_t kFrameBytes = Epd7in3f::kFrameBytes;
@@ -135,7 +138,7 @@ bool ensureWifiConnected() {
 }
 
 void waitWithButtons(uint32_t seconds);
-void actionPwrCheckin();
+void startForcedWifiSetup();
 void actionToggleOrientation();
 void actionKeySkip();
 
@@ -154,16 +157,12 @@ void goToSleep(uint32_t seconds) {
 
   Serial.printf("Deep sleeping for %us\n", seconds);
   // KEY1 (GPIO2) -> ext0, wakes on any press.
-  // KEY2 (GPIO3) -> ext1, wakes on press.
-  // KEY3 (GPIO5) is intentionally NOT a wake source (mirrors main.py's
-  // comment: ext1's WAKEUP_ALL_LOW needs all listed pins low at once,
-  // which doesn't suit independent buttons). It still works during
-  // USB-simulated sleep via waitWithButtons().
+  // KEY2 (GPIO3) + KEY3 (GPIO5) -> ext1 ANY_LOW, distinguished on wake via
+  // esp_sleep_get_ext1_wakeup_status(). KEY3 wakes are only acted on if held
+  // ~3s (Wi-Fi setup); a short tap just goes back to sleep.
   esp_sleep_enable_ext0_wakeup((gpio_num_t)kKey1Pin, 0);
-  // ESP_EXT1_WAKEUP_ALL_LOW is deprecated post-ESP32 (S3 only supports
-  // ANY_LOW); with a single-pin mask the two are equivalent, so this is a
-  // clean substitution, not a behavior change.
-  esp_sleep_enable_ext1_wakeup(1ULL << kKey2Pin, ESP_EXT1_WAKEUP_ANY_LOW);
+  uint64_t ext1Mask = (1ULL << kKey2Pin) | (1ULL << kKey3Pin);
+  esp_sleep_enable_ext1_wakeup(ext1Mask, ESP_EXT1_WAKEUP_ANY_LOW);
   esp_sleep_enable_timer_wakeup((uint64_t)seconds * 1000000ULL);
   esp_deep_sleep_start();
 }
@@ -173,7 +172,7 @@ void checkButtons() {
     delay(50);
     if (digitalRead(kKey1Pin) == LOW) {
       while (digitalRead(kKey1Pin) == LOW) delay(10);
-      actionPwrCheckin();
+      actionKeySkip();
     }
   }
   if (digitalRead(kKey2Pin) == LOW) {
@@ -185,9 +184,13 @@ void checkButtons() {
   }
   if (digitalRead(kKey3Pin) == LOW) {
     delay(50);
-    if (digitalRead(kKey3Pin) == LOW) {
-      while (digitalRead(kKey3Pin) == LOW) delay(10);
-      actionKeySkip();
+    uint32_t holdStart = millis();
+    while (digitalRead(kKey3Pin) == LOW) {
+      if (millis() - holdStart >= kWifiSetupHoldMs) {
+        startForcedWifiSetup();
+        return;
+      }
+      delay(25);
     }
   }
 }
@@ -462,19 +465,18 @@ void runConnectedSequence() {
   }
 }
 
-void actionPwrCheckin() {
-  Serial.println("KEY1: forced full server check-in");
-  sdCfg["daily_zip_version"] = "";
-  ConfigStore::saveDeviceConfig(sdCfg);
-  if (WiFi.status() != WL_CONNECTED) {
-    ensureWifiConnected();
-  }
-  if (WiFi.status() == WL_CONNECTED) {
-    runConnectedSequence();
-  } else {
-    Serial.println("WiFi unavailable for KEY1 check-in -- offline fallback");
-    runOfflineFallback();
-  }
+void startForcedWifiSetup() {
+  Serial.println("KEY3 held -- forcing WiFi setup portal");
+  String macNc = macStr;
+  macNc.replace(":", "");
+  String lines[] = {
+      "PICFRAME WI-FI SETUP",
+      "CONNECT TO WI-FI: PicFrame-" + macNc,
+      "THEN VISIT: picframe.setup",
+      "OR: 192.168.4.1",
+  };
+  runApSetupPortalWithScreen(PortalReason::kSetup, lines, sizeof(lines) / sizeof(lines[0]),
+                             sdStr("orientation", "landscape"));
 }
 
 void actionToggleOrientation() {
@@ -502,35 +504,45 @@ void actionToggleOrientation() {
 }
 
 void actionKeySkip() {
-  Serial.println("KEY3: requesting image skip");
-  if (!ensureWifiConnected()) {
-    Serial.println("Key skip: WiFi unavailable");
-    goToSleep(sdCfg["sleep_interval"] | 900);
-    return;
-  }
-  ApiClient::syncNtp();
-  RefreshResult result;
-  int batPct = getBatPct();
-  bool ok = ApiClient::callRefresh(wifiCfg["server_url"] | String(""), macStr,
-                                    wifiCfg["token"] | String(""), /*skip=*/true, batPct >= 0,
-                                    batPct, result);
-  if (!ok) {
-    Serial.println("Key skip failed");
-    goToSleep(sdCfg["sleep_interval"] | 900);
-    return;
-  }
-  sdCfg["image_index"] = result.imageIndex;
-  sdCfg["orientation"] = result.currentOrientation;
-  sdCfg["sleep_interval"] = result.sleepInterval;
-  ConfigStore::saveDeviceConfig(sdCfg);
-
+  Serial.println("KEY1: requesting next photo (fast skip)");
   JsonArray images = sdCfg["images"];
-  if (images.size() > 0 && result.imageIndex < (int)images.size()) {
-    renderAndSleep(resolveImagePath(images[result.imageIndex].as<String>()),
-                   result.currentOrientation, result.sleepInterval);
-  } else {
-    goToSleep(result.sleepInterval);
+  if (ensureWifiConnected()) {
+    RefreshResult result;
+    int batPct = getBatPct();
+    bool ok = ApiClient::callRefresh(wifiCfg["server_url"] | String("https://picframes.treee.house"),
+                                      macStr, wifiCfg["token"] | String(""), /*skip=*/true,
+                                      batPct >= 0, batPct, result);
+    if (ok) {
+      sdCfg["image_index"] = result.imageIndex;
+      sdCfg["orientation"] = result.currentOrientation;
+      sdCfg["sleep_interval"] = result.sleepInterval;
+      ConfigStore::saveDeviceConfig(sdCfg);
+      if (images.size() > 0 && result.imageIndex < (int)images.size()) {
+        String imgPath = resolveImagePath(images[result.imageIndex].as<String>());
+        if (LittleFS.exists(imgPath)) {
+          renderAndSleep(imgPath, result.currentOrientation, result.sleepInterval);
+        } else {
+          Serial.println("KEY1: target image not cached -- running full check-in");
+          runConnectedSequence();
+        }
+      } else {
+        goToSleep(result.sleepInterval);
+      }
+      return;
+    }
   }
+  Serial.println("KEY1: offline/refresh failed -- advancing cached image locally");
+  if (images.size() > 0) {
+    int nextIdx = ((int)(sdCfg["image_index"] | 0) + 1) % (int)images.size();
+    sdCfg["image_index"] = nextIdx;
+    ConfigStore::saveDeviceConfig(sdCfg);
+    String imgPath = resolveImagePath(images[nextIdx].as<String>());
+    if (LittleFS.exists(imgPath)) {
+      renderAndSleep(imgPath, sdStr("orientation", "landscape"), sdCfg["sleep_interval"] | 900);
+      return;
+    }
+  }
+  goToSleep(sdCfg["sleep_interval"] | 900);
 }
 
 }  // namespace
@@ -549,50 +561,65 @@ void setup() {
 
   // ── Deep-sleep wake-cause routing ──────────────────────────────────────
   esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
-  bool wakeKey1 = false, wakeKey2 = false;
+  bool wakeKey1 = false, wakeKey2 = false, wakeKey3 = false;
   if (wakeCause == ESP_SLEEP_WAKEUP_EXT0) {
-    Serial.println("Woken by KEY1 (ext0) -- will run full check-in");
+    Serial.println("Woken by KEY1 (ext0) -- next photo");
     wakeKey1 = true;
   } else if (wakeCause == ESP_SLEEP_WAKEUP_EXT1) {
-    Serial.println("Woken by KEY2 (ext1) -- will toggle orientation");
-    wakeKey2 = true;
+    uint64_t ext1Status = esp_sleep_get_ext1_wakeup_status();
+    if (ext1Status & (1ULL << kKey2Pin)) {
+      Serial.println("Woken by KEY2 (ext1) -- will toggle orientation");
+      wakeKey2 = true;
+    }
+    if (ext1Status & (1ULL << kKey3Pin)) {
+      Serial.println("Woken by KEY3 (ext1) -- checking 3s hold for Wi-Fi setup");
+      wakeKey3 = true;
+    }
   }
-  // Timer wake (periodic self-advance) intentionally sets neither flag --
+  // Timer wake (periodic self-advance) intentionally sets no flag --
   // it falls through to the normal connected-sequence path below, which
   // always sends skip=true to /api/refresh (see runConnectedSequence()).
+
+  macStr = WifiManager::macAddress();
+  Serial.println("Device MAC: " + macStr);
+  ConfigStore::loadWifiConfig(wifiCfg);
+  ConfigStore::loadDeviceConfig(sdCfg);
 
   delay(100);
   key1Pressed = wakeKey1 || digitalRead(kKey1Pin) == LOW;
   key2Pressed = wakeKey2 || digitalRead(kKey2Pin) == LOW;
-  key3Pressed = digitalRead(kKey3Pin) == LOW;
-  if (key1Pressed) while (digitalRead(kKey1Pin) == LOW) delay(10);
-  if (key2Pressed) while (digitalRead(kKey2Pin) == LOW) delay(10);
-  if (key3Pressed) while (digitalRead(kKey3Pin) == LOW) delay(10);
 
-  macStr = WifiManager::macAddress();
-  Serial.println("Device MAC: " + macStr);
-
-  ConfigStore::loadWifiConfig(wifiCfg);
-  ConfigStore::loadDeviceConfig(sdCfg);
-
-  if (key3Pressed) {
-    // KEY3 held at boot / wake: force the Wi-Fi setup portal, even when
-    // cached images exist (otherwise a bad Wi-Fi change is unrecoverable).
-    Serial.println("KEY3 held at boot -- forcing WiFi setup portal");
-    String macNc = macStr;
-    macNc.replace(":", "");
-    String lines[] = {
-        "PICFRAME WI-FI SETUP",
-        "CONNECT TO WI-FI: PicFrame-" + macNc,
-        "THEN VISIT: picframe.setup",
-        "OR: 192.168.4.1",
-    };
-    runApSetupPortalWithScreen(PortalReason::kSetup, lines, sizeof(lines) / sizeof(lines[0]),
-                               sdStr("orientation", "landscape"));
+  // KEY3: hold ~3s to force the Wi-Fi setup portal (even with cached images).
+  if (wakeKey3 || digitalRead(kKey3Pin) == LOW) {
+    uint32_t holdStart = millis();
+    bool heldEnough = false;
+    while (digitalRead(kKey3Pin) == LOW) {
+      if (millis() - holdStart >= kWifiSetupHoldMs) {
+        heldEnough = true;
+        break;
+      }
+      delay(25);
+    }
+    if (heldEnough) {
+      startForcedWifiSetup();
+      return;
+    }
+    if (wakeKey3) {
+      Serial.println("KEY3 short press ignored (hold ~3s for Wi-Fi setup) -- back to sleep");
+      goToSleep(sdCfg["sleep_interval"] | 900);
+      return;
+    }
+  }
+  if (key1Pressed) {
+    while (digitalRead(kKey1Pin) == LOW) delay(10);
+    actionKeySkip();
     return;
   }
-  if (key1Pressed) { actionPwrCheckin(); return; }
-  if (key2Pressed) { actionToggleOrientation(); return; }
+  if (key2Pressed) {
+    while (digitalRead(kKey2Pin) == LOW) delay(10);
+    actionToggleOrientation();
+    return;
+  }
 
   String ssid = wifiCfg["ssid"] | String("");
   if (ssid.length() == 0) {
