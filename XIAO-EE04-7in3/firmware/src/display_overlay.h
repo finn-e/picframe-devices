@@ -10,6 +10,7 @@
 
 #include <Arduino.h>
 #include <cstdint>
+#include <vector>
 
 namespace DisplayOverlay {
 
@@ -59,5 +60,34 @@ void renderOutlinedTextLine(uint8_t* buf, const String& text, int y, int scale =
 // the same 270-degree packing the server uses: visual (vx,vy) -> physical
 // (width-1-vy, vx). Used by _draw_message_screen's portrait path.
 void renderOutlinedTextLinePortrait(uint8_t* buf, const String& text, int vy, int scale = 1);
+
+struct StatusImageItem {
+  String label;
+  String path;
+};
+
+struct StatusScreenInfo {
+  String deviceName;
+  String ownerUsername;
+  String playlistName;
+  String mac;
+  String fwVersion;
+  String ssid;
+  String lastIp;
+  String serverHost;
+  bool paired = false;
+  String orientation;
+  uint32_t sleepInterval = 900;
+  int batteryPct = -1;
+  float batteryVolts = 0.0f;
+  int currentIndex = 0;
+  std::vector<StatusImageItem> images;
+};
+
+// Renders a full-frame status dashboard (header with device name + battery,
+// owner/playlist/network/firmware metadata, thumbnail grid of loaded images
+// from LittleFS, and button legend footer). Supports both landscape and
+// portrait orientations.
+void renderStatusScreen(uint8_t* buf, const StatusScreenInfo& info);
 
 }  // namespace DisplayOverlay

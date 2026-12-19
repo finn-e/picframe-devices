@@ -4,7 +4,7 @@
 
 namespace XiaoCommon {
 
-bool Battery::getPercentage(int& outPct) {
+bool Battery::getVoltageAndPercentage(float& outVolts, int& outPct) {
   pinMode(kEnablePin, OUTPUT);
   digitalWrite(kEnablePin, HIGH);
   delay(kSettleDelayMs);
@@ -37,8 +37,14 @@ bool Battery::getPercentage(int& outPct) {
   if (pctInt < 0) pctInt = 0;
   if (pctInt > 100) pctInt = 100;
   Serial.printf("[battery] adc=%umV voltage=%.3fV pct=%d%%\n", mv, voltage, pctInt);
+  outVolts = voltage;
   outPct = pctInt;
   return true;
+}
+
+bool Battery::getPercentage(int& outPct) {
+  float unusedVolts = 0.0f;
+  return getVoltageAndPercentage(unusedVolts, outPct);
 }
 
 bool Battery::isUsbConnected() { return false; }

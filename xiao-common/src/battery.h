@@ -48,6 +48,9 @@ class Battery {
   // is always left LOW afterward, including on the error path.
   static bool getPercentage(int& outPct);
 
+  // Same as getPercentage(), but also returns the calibrated battery voltage.
+  static bool getVoltageAndPercentage(float& outVolts, int& outPct);
+
   // Always false: the EE04 board has no USB-presence sense pin, so deep
   // sleep always happens for real regardless of USB power. See class-level
   // comment / battery.py docstring for rationale. Flip this locally to

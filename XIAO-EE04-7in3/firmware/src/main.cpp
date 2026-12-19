@@ -5,7 +5,7 @@
 // Falls back to AP captive portal when WiFi/server is unreachable.
 // Buttons (board order: Power switch, RST, KEY3, KEY2, KEY1, USB-C):
 //   RST          = normal boot / full check-in
-//   KEY1 (GPIO2) = next photo (fast skip; ext0 wake)
+//   KEY1 (GPIO2) = tap: next photo (fast skip); hold ~2s: status display (ext0 wake)
 //   KEY2 (GPIO3) = toggle orientation (ext1 wake)
 //   KEY3 (GPIO5) = hold ~3s for Wi-Fi setup portal (ext1 wake)
 //
@@ -41,9 +41,10 @@ using namespace XiaoCommon;
 
 namespace {
 
-constexpr int kKey1Pin = 2;  // next photo (fast skip)
+constexpr int kKey1Pin = 2;  // tap: next photo, hold ~2s: status display
 constexpr int kKey2Pin = 3;  // toggle orientation
 constexpr int kKey3Pin = 5;  // hold ~3s: Wi-Fi setup portal
+constexpr uint32_t kStatusHoldMs = 1500;
 constexpr uint32_t kWifiSetupHoldMs = 2500;
 constexpr const char* kHwProfile = "Seeed-EE04-Spectra6-7in3";
 constexpr const char* kResolution = "800x480";
@@ -139,6 +140,7 @@ bool ensureWifiConnected() {
 
 void waitWithButtons(uint32_t seconds);
 void startForcedWifiSetup();
+void actionShowStatus();
 void actionToggleOrientation();
 void actionKeySkip();
 
@@ -171,7 +173,14 @@ void checkButtons() {
   if (digitalRead(kKey1Pin) == LOW) {
     delay(50);
     if (digitalRead(kKey1Pin) == LOW) {
-      while (digitalRead(kKey1Pin) == LOW) delay(10);
+      uint32_t holdStart = millis();
+      while (digitalRead(kKey1Pin) == LOW) {
+        if (millis() - holdStart >= kStatusHoldMs) {
+          actionShowStatus();
+          return;
+        }
+        delay(25);
+      }
       actionKeySkip();
     }
   }
@@ -414,6 +423,7 @@ void runConnectedSequence() {
   if (wifiChanged) ConfigStore::saveWifiConfig(wifiCfg);
   if (!dcfg["debug"].isNull()) sdCfg["debug"] = (bool)dcfg["debug"];
   sdCfg["last_checkin"] = (uint32_t)time(nullptr);
+  sdCfg["last_ip"] = WiFi.localIP().toString();
   ConfigStore::mergeDeviceConfig(sdCfg, dcfg.as<JsonObjectConst>());
   ConfigStore::saveDeviceConfig(sdCfg);
 
@@ -463,6 +473,87 @@ void runConnectedSequence() {
     failReason = "PLAYLIST EMPTY";
     goToSleep(sdCfg["sleep_interval"] | 900);
   }
+}
+
+void actionShowStatus() {
+  Serial.println("KEY1 held -- rendering status display");
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+
+  DisplayOverlay::StatusScreenInfo info;
+  info.deviceName = sdStr("device_name", macStr.c_str());
+  info.ownerUsername = sdStr("owner_username", wifiCfg["username"] | "");
+  info.playlistName = sdStr("playlist_name", "");
+  info.mac = macStr;
+  info.fwVersion = FW_VERSION;
+  info.ssid = wifiCfg["ssid"] | String("");
+  info.lastIp = sdStr("last_ip", "");
+  String serverUrl = wifiCfg["server_url"] | String("https://picframes.treee.house");
+  for (const char* prefix : {"https://", "http://"}) {
+    if (serverUrl.startsWith(prefix)) {
+      serverUrl = serverUrl.substring(strlen(prefix));
+      break;
+    }
+  }
+  info.serverHost = serverUrl;
+  String tok = wifiCfg["token"] | String("");
+  info.paired = tok.length() > 0;
+  info.orientation = sdStr("orientation", "landscape");
+  info.sleepInterval = sdCfg["sleep_interval"] | 900;
+  info.currentIndex = sdCfg["image_index"] | 0;
+
+  float volts = 0.0f;
+  int pct = -1;
+  if (Battery::getVoltageAndPercentage(volts, pct)) {
+    info.batteryVolts = volts;
+    info.batteryPct = pct;
+  }
+
+  JsonArray images = sdCfg["images"];
+  if (images.size() > 0) {
+    for (JsonVariant v : images) {
+      String base = v.as<String>();
+      info.images.push_back({base, resolveImagePath(base)});
+    }
+  } else {
+    String suffix = (info.orientation.indexOf("landscape") >= 0) ? "_l.bin" : "_p.bin";
+    File dir = LittleFS.open("/images");
+    if (dir && dir.isDirectory()) {
+      File entry = dir.openNextFile();
+      while (entry) {
+        String name = entry.name();
+        if (name.endsWith(suffix)) {
+          String base = name.substring(0, name.length() - suffix.length());
+          info.images.push_back({base, String("/images/") + name});
+        }
+        entry = dir.openNextFile();
+      }
+      dir.close();
+    }
+  }
+
+  uint8_t* buf = (uint8_t*)malloc(kFrameBytes);
+  if (!buf) {
+    Serial.println("actionShowStatus: OOM allocating 192KB frame buffer");
+    goToSleep(info.sleepInterval);
+    return;
+  }
+  DisplayOverlay::renderStatusScreen(buf, info);
+
+  const char* outPath = "/status_screen.bin";
+  File out = LittleFS.open(outPath, "w");
+  if (out) {
+    out.write(buf, kFrameBytes);
+    out.close();
+  }
+  free(buf);
+
+  Epd7in3f epd;
+  epd.displayFile(outPath, info.orientation);
+  LittleFS.remove(outPath);
+
+  Serial.println("Status display rendered.");
+  goToSleep(info.sleepInterval);
 }
 
 void startForcedWifiSetup() {
@@ -611,7 +702,19 @@ void setup() {
     }
   }
   if (key1Pressed) {
-    while (digitalRead(kKey1Pin) == LOW) delay(10);
+    uint32_t holdStart = millis();
+    bool heldEnough = false;
+    while (digitalRead(kKey1Pin) == LOW) {
+      if (millis() - holdStart >= kStatusHoldMs) {
+        heldEnough = true;
+        break;
+      }
+      delay(25);
+    }
+    if (heldEnough) {
+      actionShowStatus();
+      return;
+    }
     actionKeySkip();
     return;
   }
