@@ -25,8 +25,10 @@ class Battery {
   // from battery.py's _V_MIN / _V_MAX / _SCALE.
   static constexpr float kVMinVolts = 3.3f;   // 0%
   static constexpr float kVMaxVolts = 4.2f;   // 100%
-  // Voltage divider scale factor from the EE04 schematic (~100k / 620k).
-  static constexpr float kDividerScale = 7.16f;
+  // Voltage divider scale factor for the Seeed EE04/EE02 (2:1 divider on
+  // GPIO1/GPIO6). Previous 7.16 value inflated every reading above 4.2V and
+  // clamped reported battery percentage to 100%.
+  static constexpr float kDividerScale = 2.0f;
 
   static constexpr int kAdcPin = 1;     // A0 - battery voltage divider output
   static constexpr int kEnablePin = 6;  // A5/D5 - HIGH before ADC read, LOW after
