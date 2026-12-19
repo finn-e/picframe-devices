@@ -7,11 +7,9 @@
 //
 // Judgment calls / known gaps vs. the MicroPython original -- see the
 // final report for the full list:
-//  - OTA firmware update (download_and_apply_update) is NOT implemented.
-//    The Python mechanism copies .py source files onto a filesystem and
-//    soft-resets, which has no equivalent for compiled firmware. callUpdate
-//    is still invoked (so the server sees checkins correctly) but a
-//    non-empty zip URL is only logged, not applied.
+//  - OTA firmware update: handled by XiaoCommon::OtaUpdater (kind=bin).
+//  - Holding KEY3 at boot (or while tapping KEY1/KEY2 to wake) forces the
+//    Wi-Fi setup portal, even when cached images exist.
 //  - ESP32-S3 ext0/ext1 wakeup mapped 1:1 to KEY1/KEY2 as in the Python;
 //    verified against esp_sleep.h that ext0 is supported on S3's RTC IO
 //    (GPIO2/3 are both within the RTC-capable range).
@@ -20,6 +18,7 @@
 #include <Arduino.h>
 #include <LittleFS.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <esp_sleep.h>
 #include <vector>
 
@@ -99,6 +98,41 @@ void hardReboot() {
 }
 
 void softReboot() { hardReboot(); }  // Arduino has no separate soft-reset primitive worth porting
+
+void drawMessageScreen(const String lines[], size_t count, const String& orientation);
+
+// Shows `lines` on the panel, then runs the AP setup portal pre-filled from
+// the stored wifiCfg (so a pre-paired server_url/username/token survives),
+// saves the result, and reboots.
+void runApSetupPortalWithScreen(PortalReason reason, const String lines[], size_t lineCount,
+                                const String& orientation) {
+  drawMessageScreen(lines, lineCount, orientation);
+
+  WifiSetupData current;
+  current.ssid = wifiCfg["ssid"] | "";
+  current.password = wifiCfg["password"] | "";
+  current.serverUrl = wifiCfg["server_url"] | "https://picframes.treee.house";
+  current.username = wifiCfg["username"] | "";
+  current.token = wifiCfg["token"] | "";
+  WifiManager::runApSetupPortal(macStr, reason, current, [](const WifiSetupData& d) {
+    wifiCfg["ssid"] = d.ssid;
+    wifiCfg["password"] = d.password;
+    wifiCfg["server_url"] = d.serverUrl;
+    wifiCfg["username"] = d.username;
+    wifiCfg["token"] = d.token;
+    ConfigStore::saveWifiConfig(wifiCfg);
+  });
+  delay(500);
+  hardReboot();
+}
+
+bool ensureWifiConnected() {
+  if (WiFi.status() == WL_CONNECTED) return true;
+  String ssid = wifiCfg["ssid"] | String("");
+  String pwd = wifiCfg["password"] | String("");
+  if (ssid.length() == 0) return false;
+  return WifiManager::connectStation(ssid, pwd);
+}
 
 void waitWithButtons(uint32_t seconds);
 void actionPwrCheckin();
@@ -305,25 +339,8 @@ void runOfflineFallback() {
         "THEN VISIT: picframe.setup",
         "OR: 192.168.4.1",
     };
-    drawMessageScreen(lines, sizeof(lines) / sizeof(lines[0]), orient);
-
-    WifiSetupData current;
-    current.ssid = wifiCfg["ssid"] | "";
-    current.password = wifiCfg["password"] | "";
-    current.serverUrl = wifiCfg["server_url"] | "https://picframes.treee.house";
-    current.username = wifiCfg["username"] | "";
-    current.token = wifiCfg["token"] | "";
-    WifiManager::runApSetupPortal(macStr, PortalReason::kWifiFailed, current,
-                                   [](const WifiSetupData& d) {
-                                     wifiCfg["ssid"] = d.ssid;
-                                     wifiCfg["password"] = d.password;
-                                     wifiCfg["server_url"] = d.serverUrl;
-                                     wifiCfg["username"] = d.username;
-                                     wifiCfg["token"] = d.token;
-                                     ConfigStore::saveWifiConfig(wifiCfg);
-                                   });
-    delay(500);
-    softReboot();
+    runApSetupPortalWithScreen(PortalReason::kWifiFailed, lines,
+                               sizeof(lines) / sizeof(lines[0]), orient);
     return;
   }
 
@@ -350,26 +367,10 @@ void runOfflineFallback() {
 void runConnectedSequence() {
   String serverUrl = wifiCfg["server_url"] | String("https://picframes.treee.house");
   String token = wifiCfg["token"] | String("");
-  String updateVer = sdCfg["update_version"] | String("");
 
   ApiClient::syncNtp();
 
-  String zipUrl;
-  bool ok = ApiClient::callUpdate(serverUrl, macStr, token, kHwProfile, updateVer, FW_VERSION,
-                                   zipUrl);
-  if (!ok) {
-    failReason = "UPDATE CHECK FAILED: TRANSPORT ERROR";
-    runOfflineFallback();
-    return;
-  }
-  if (zipUrl.length() > 0) {
-    // This is the daily image-bundle zip URL (kind=zip, the server's
-    // default), not a firmware update -- it is downloaded further below
-    // as part of the daily.zip flow. Logged here only for visibility.
-    Serial.printf("Daily zip update available: %s\n", zipUrl.c_str());
-  }
-
-  // Real firmware OTA: a separate, explicit kind=bin check against
+  // Real firmware OTA: an explicit kind=bin check against
   // FW_VERSION (see ota_updater.h). Runs once per wake cycle, same cadence
   // as the rest of this sequence -- fails soft on any error.
   OtaUpdater::checkAndApply(serverUrl, macStr, token, kHwProfile);
@@ -393,7 +394,7 @@ void runConnectedSequence() {
   }
 
   JsonDocument dcfg;
-  if (!ApiClient::callDailyConfig(serverUrl, macStr, token, sdCfg["update_version"] | String(""),
+  if (!ApiClient::callDailyConfig(serverUrl, macStr, token, FW_VERSION,
                                    dcfg)) {
     failReason = "CONFIG FAILED";
     runOfflineFallback();
@@ -466,11 +467,7 @@ void actionPwrCheckin() {
   sdCfg["daily_zip_version"] = "";
   ConfigStore::saveDeviceConfig(sdCfg);
   if (WiFi.status() != WL_CONNECTED) {
-    String ssid = wifiCfg["ssid"] | String("");
-    String pwd = wifiCfg["password"] | String("");
-    if (ssid.length() > 0) {
-      WifiManager::connectStation(ssid, pwd);
-    }
+    ensureWifiConnected();
   }
   if (WiFi.status() == WL_CONNECTED) {
     runConnectedSequence();
@@ -493,8 +490,12 @@ void actionToggleOrientation() {
   sdCfg["orientation"] = newOrient;
   ConfigStore::saveDeviceConfig(sdCfg);
   String serverOrient = (newOrient.indexOf("portrait") >= 0) ? "portrait" : "landscape";
-  ApiClient::callChangeOrientation(wifiCfg["server_url"] | String(""), macStr,
-                                    wifiCfg["token"] | String(""), serverOrient);
+  if (ensureWifiConnected()) {
+    ApiClient::callChangeOrientation(wifiCfg["server_url"] | String(""), macStr,
+                                      wifiCfg["token"] | String(""), serverOrient);
+  } else {
+    Serial.println("KEY2: WiFi unavailable -- orientation changed locally only");
+  }
   Serial.println("Orientation changed -- rebooting");
   delay(300);
   hardReboot();
@@ -502,6 +503,11 @@ void actionToggleOrientation() {
 
 void actionKeySkip() {
   Serial.println("KEY3: requesting image skip");
+  if (!ensureWifiConnected()) {
+    Serial.println("Key skip: WiFi unavailable");
+    goToSleep(sdCfg["sleep_interval"] | 900);
+    return;
+  }
   ApiClient::syncNtp();
   RefreshResult result;
   int batPct = getBatPct();
@@ -569,9 +575,24 @@ void setup() {
   ConfigStore::loadWifiConfig(wifiCfg);
   ConfigStore::loadDeviceConfig(sdCfg);
 
+  if (key3Pressed) {
+    // KEY3 held at boot / wake: force the Wi-Fi setup portal, even when
+    // cached images exist (otherwise a bad Wi-Fi change is unrecoverable).
+    Serial.println("KEY3 held at boot -- forcing WiFi setup portal");
+    String macNc = macStr;
+    macNc.replace(":", "");
+    String lines[] = {
+        "PICFRAME WI-FI SETUP",
+        "CONNECT TO WI-FI: PicFrame-" + macNc,
+        "THEN VISIT: picframe.setup",
+        "OR: 192.168.4.1",
+    };
+    runApSetupPortalWithScreen(PortalReason::kSetup, lines, sizeof(lines) / sizeof(lines[0]),
+                               sdStr("orientation", "landscape"));
+    return;
+  }
   if (key1Pressed) { actionPwrCheckin(); return; }
   if (key2Pressed) { actionToggleOrientation(); return; }
-  if (key3Pressed) { actionKeySkip(); return; }
 
   String ssid = wifiCfg["ssid"] | String("");
   if (ssid.length() == 0) {
@@ -585,20 +606,8 @@ void setup() {
         "THEN VISIT: picframe.setup",
         "OR: 192.168.4.1",
     };
-    drawMessageScreen(lines, sizeof(lines) / sizeof(lines[0]), orientation);
-
-    WifiSetupData current;
-    WifiManager::runApSetupPortal(macStr, PortalReason::kSetup, current,
-                                   [](const WifiSetupData& d) {
-                                     wifiCfg["ssid"] = d.ssid;
-                                     wifiCfg["password"] = d.password;
-                                     wifiCfg["server_url"] = d.serverUrl;
-                                     wifiCfg["username"] = d.username;
-                                     wifiCfg["token"] = d.token;
-                                     ConfigStore::saveWifiConfig(wifiCfg);
-                                   });
-    delay(500);
-    softReboot();
+    runApSetupPortalWithScreen(PortalReason::kSetup, lines, sizeof(lines) / sizeof(lines[0]),
+                               orientation);
     return;
   }
 
@@ -615,8 +624,16 @@ void setup() {
   bool authFailed = false;
   {
     HTTPClient http;
+    WiFiClientSecure secureClient;
     String url = serverUrl + "/api/update?hw=" + kHwProfile + "&version=0";
-    if (http.begin(url)) {
+    bool began;
+    if (url.startsWith("https://")) {
+      secureClient.setInsecure();
+      began = http.begin(secureClient, url);
+    } else {
+      began = http.begin(url);
+    }
+    if (began) {
       int status = http.GET();
       if (status == 403 || status == 401) {
         authFailed = true;

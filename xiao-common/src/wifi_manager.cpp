@@ -69,7 +69,7 @@ const char* kSetupHtmlTemplate =
     "<h2>PicFrame Setup</h2>"
     "<div class=\"sub\">Device ID: %DEVID% &nbsp;|&nbsp; MAC: %MAC%</div>"
     "%ERR%"
-    "<div class=\"notice\">Enter your Wi-Fi credentials and PicFrames server details.</div>"
+    "<div class=\"notice\">%NOTICE%</div>"
     "<form method=\"POST\" action=\"/save\">"
     "<div class=\"ig\"><label>Wi-Fi Network (SSID)</label>"
     "<input type=\"text\" name=\"ssid\" value=\"%SSID%\" required></div>"
@@ -81,7 +81,7 @@ const char* kSetupHtmlTemplate =
     "<div class=\"ig\"><label>Username</label>"
     "<input type=\"text\" name=\"username\" value=\"%USERNAME%\"></div>"
     "<div class=\"ig\"><label>Password</label>"
-    "<input type=\"password\" name=\"token\" value=\"\"></div>"
+    "<input type=\"password\" name=\"token\" value=\"\" placeholder=\"%TOKENPH%\"></div>"
     "<input type=\"submit\" value=\"Save &amp; Connect\"></form></div></body></html>";
 
 const char* kReconfigHtmlTemplate =
@@ -216,16 +216,27 @@ void WifiManager::setupRoutes(WebServer& server, DNSServer& /*dns*/, const Strin
       err = "<div class=\"err\">Could not connect to Wi-Fi. Check the network name and "
             "password.</div>";
     }
+    String notice, tokenPh;
+    if (current.token.length() > 0) {
+      notice = "Already paired with your server! Enter your Wi-Fi network and password below "
+               "(leave Password blank to keep existing pairing).";
+      tokenPh = "Leave blank to keep existing";
+    } else {
+      notice = "Enter your Wi-Fi credentials and PicFrames server details.";
+      tokenPh = "";
+    }
     TemplateVar repl[] = {
         {"%DEVID%", devId},
         {"%MAC%", mac},
         {"%ERR%", err},
+        {"%NOTICE%", notice},
+        {"%TOKENPH%", tokenPh},
         {"%SSID%", htmlEscape(current.ssid)},
         {"%WIFIPASS%", htmlEscape(current.password)},
         {"%SERVERURL%", htmlEscape(current.serverUrl)},
         {"%USERNAME%", htmlEscape(current.username)},
     };
-    String html = renderTemplate(kSetupHtmlTemplate, repl, 7);
+    String html = renderTemplate(kSetupHtmlTemplate, repl, sizeof(repl) / sizeof(repl[0]));
     server.send(200, "text/html", html);
   };
 

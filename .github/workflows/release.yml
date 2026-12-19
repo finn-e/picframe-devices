@@ -38,6 +38,31 @@ jobs:
             (cd "dist/$BOARD" && zip -r "../$BOARD.zip" .)
           done
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ hashFiles('**/platformio.ini') }}
+          restore-keys: pio-${{ runner.os }}-
+
+      - name: Install PlatformIO
+        run: pip install platformio
+
+      - name: Build PlatformIO firmware (.bin)
+        run: |
+          TAG=${{ steps.semver.outputs.version }}
+          mkdir -p dist
+          for BOARD in XIAO-EE04-7in3 XIAO-EE04-13in3; do
+            (cd "$BOARD/firmware" && FW_VERSION="$TAG" pio run)
+            cp "$BOARD/firmware/.pio/build/seeed_xiao_esp32s3/firmware.bin" "dist/$BOARD-$TAG.bin"
+            cp "$BOARD/firmware/.pio/build/seeed_xiao_esp32s3/firmware.bin" "dist/$BOARD.bin"
+          done
+
       - name: Generate Changelog
         id: changelog
         run: |
@@ -59,6 +84,10 @@ jobs:
             dist/XIAO-EE04-7in3.zip
             dist/XIAO-EE04-13in3-*.zip
             dist/XIAO-EE04-13in3.zip
+            dist/XIAO-EE04-7in3-*.bin
+            dist/XIAO-EE04-7in3.bin
+            dist/XIAO-EE04-13in3-*.bin
+            dist/XIAO-EE04-13in3.bin
           draft: false
           prerelease: false
           make_latest: true
@@ -83,6 +112,8 @@ jobs:
           files: |
             dist/XIAO-EE04-7in3.zip
             dist/XIAO-EE04-13in3.zip
+            dist/XIAO-EE04-7in3.bin
+            dist/XIAO-EE04-13in3.bin
           make_latest: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

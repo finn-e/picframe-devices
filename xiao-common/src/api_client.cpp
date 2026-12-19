@@ -75,7 +75,7 @@ bool ApiClient::callDailyConfig(const String& serverUrl, const String& mac, cons
                                  const String& fwVersion, JsonDocument& outDoc) {
   WiFiClientSecure secureClient;
   HTTPClient http;
-  String url = serverUrl + "/api/daily-config";
+  String url = serverUrl + "/api/frame-config";
   if (!beginRequest(http, secureClient, url)) return false;
   http.setTimeout(10000);
   makeHeaders(http, mac, token, fwVersion);
@@ -84,7 +84,7 @@ bool ApiClient::callDailyConfig(const String& serverUrl, const String& mac, cons
     // Kept permanently: a non-200 here (usually a bad/stale device token)
     // is otherwise indistinguishable from any other "CONFIG FAILED" cause
     // on the panel's REASON line.
-    Serial.printf("[daily-config] GET %s -> HTTP %d, body: %s\n", url.c_str(), code,
+    Serial.printf("[frame-config] GET %s -> HTTP %d, body: %s\n", url.c_str(), code,
                   http.getString().c_str());
     http.end();
     return false;
@@ -99,7 +99,7 @@ int ApiClient::callDailyZip(const String& serverUrl, const String& mac, const St
   WiFiClientSecure secureClient;
   HTTPClient http;
   String version = dailyZipVersion.length() > 0 ? dailyZipVersion : "0";
-  String url = serverUrl + "/api/daily-zip?version=" + version;
+  String url = serverUrl + "/api/image-zip?version=" + version;
   if (!beginRequest(http, secureClient, url)) return -1;
   http.setTimeout(30000);
   makeHeaders(http, mac, token);
