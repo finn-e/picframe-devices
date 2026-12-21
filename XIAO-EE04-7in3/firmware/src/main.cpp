@@ -5,9 +5,9 @@
 // Falls back to AP captive portal when WiFi/server is unreachable.
 // Buttons (board order: Power switch, RST, KEY3, KEY2, KEY1, USB-C):
 //   RST          = normal boot / full check-in
-//   KEY1 (GPIO2) = tap: next photo (fast skip); hold ~2s: status display (ext0 wake)
-//   KEY2 (GPIO3) = toggle orientation (ext1 wake)
-//   KEY3 (GPIO5) = hold ~3s for Wi-Fi setup portal (ext1 wake)
+//   KEY1 (GPIO2) = tap: next photo (fast skip); hold ~2.5s: status display (ext0 wake)
+//   KEY2 (GPIO3) = tap: toggle orientation; hold ~2.5s (+ refresh + ~2.5s): factory reset (ext1 wake)
+//   KEY3 (GPIO5) = hold ~2.5s for Wi-Fi setup portal (ext1 wake)
 //
 // Judgment calls / known gaps vs. the MicroPython original -- see the
 // final report for the full list:
@@ -22,6 +22,7 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <esp_sleep.h>
+#include <esp_system.h>
 #include <vector>
 
 #include "api_client.h"
@@ -41,11 +42,14 @@ using namespace XiaoCommon;
 
 namespace {
 
-constexpr int kKey1Pin = 2;  // tap: next photo, hold ~2s: status display
-constexpr int kKey2Pin = 3;  // toggle orientation
-constexpr int kKey3Pin = 5;  // hold ~3s: Wi-Fi setup portal
-constexpr uint32_t kStatusHoldMs = 1500;
+constexpr int kKey1Pin = 2;  // tap: next photo, hold ~2.5s: status display
+constexpr int kKey2Pin = 3;  // tap: toggle orientation, hold ~2.5s: factory reset
+constexpr int kKey3Pin = 5;  // hold ~2.5s: Wi-Fi setup portal
+constexpr uint32_t kStatusHoldMs = 2500;
 constexpr uint32_t kWifiSetupHoldMs = 2500;
+constexpr uint32_t kFactoryResetHoldMs = 2500;
+constexpr uint32_t kFactoryResetConfirmMs = 2500;
+constexpr uint32_t kFactoryResetReleaseDebounceMs = 60;
 constexpr const char* kHwProfile = "Seeed-EE04-Spectra6-7in3";
 constexpr const char* kResolution = "800x480";
 constexpr size_t kFrameBytes = Epd7in3f::kFrameBytes;
@@ -58,6 +62,8 @@ String failReason;
 bool key1Pressed = false;
 bool key2Pressed = false;
 bool key3Pressed = false;
+bool gFactoryResetReleased = false;
+uint32_t gFactoryResetHighSince = 0;
 
 // ---- small helpers mirroring main.py's module-level functions ----
 
@@ -71,6 +77,40 @@ int getBatPct() {
   if (!Battery::getPercentage(pct)) return -1;  // -1 mirrors Python's None
   if (pct < 20 && Battery::isUsbConnected()) return 20;
   return pct;
+}
+
+void wipeAllInDir(const char* dirPath) {
+  File dir = LittleFS.open(dirPath);
+  if (!dir || !dir.isDirectory()) return;
+  File entry = dir.openNextFile();
+  std::vector<String> toRemove;
+  String prefix = String(dirPath);
+  if (!prefix.endsWith("/")) prefix += "/";
+  while (entry) {
+    String name = entry.name();
+    String fullPath = name.startsWith("/") ? name : (prefix + name);
+    toRemove.push_back(fullPath);
+    entry = dir.openNextFile();
+  }
+  dir.close();
+  for (auto& p : toRemove) LittleFS.remove(p);
+}
+
+void pollFactoryResetButton() {
+  if (digitalRead(kKey2Pin) != LOW) {
+    if (gFactoryResetHighSince == 0) {
+      gFactoryResetHighSince = millis();
+    } else if (millis() - gFactoryResetHighSince >= kFactoryResetReleaseDebounceMs) {
+      gFactoryResetReleased = true;
+    }
+  } else {
+    gFactoryResetHighSince = 0;
+  }
+}
+
+bool shouldAbortFactoryResetBeforeRefresh() {
+  pollFactoryResetButton();
+  return gFactoryResetReleased;
 }
 
 void wipeImages() {
@@ -141,6 +181,7 @@ bool ensureWifiConnected() {
 void waitWithButtons(uint32_t seconds);
 void startForcedWifiSetup();
 void actionShowStatus();
+void actionFactoryReset();
 void actionToggleOrientation();
 void actionKeySkip();
 
@@ -187,7 +228,14 @@ void checkButtons() {
   if (digitalRead(kKey2Pin) == LOW) {
     delay(50);
     if (digitalRead(kKey2Pin) == LOW) {
-      while (digitalRead(kKey2Pin) == LOW) delay(10);
+      uint32_t holdStart = millis();
+      while (digitalRead(kKey2Pin) == LOW) {
+        if (millis() - holdStart >= kFactoryResetHoldMs) {
+          actionFactoryReset();
+          return;
+        }
+        delay(25);
+      }
       actionToggleOrientation();
     }
   }
@@ -214,13 +262,14 @@ void waitWithButtons(uint32_t seconds) {
 
 // ---- display ----
 
-void drawMessageScreen(const String lines[], size_t count, const String& orientation) {
+bool prepareMessageScreenFile(const String lines[], size_t count, const String& orientation,
+                              const char* outPath) {
   const char* logoFile =
       (orientation.indexOf("landscape") >= 0) ? "/picframes_logo_l.bin" : "/picframes_logo_p.bin";
   uint8_t* buf = (uint8_t*)malloc(kFrameBytes);
   if (!buf) {
-    Serial.println("drawMessageScreen: OOM allocating frame buffer");
-    return;
+    Serial.println("prepareMessageScreenFile: OOM allocating frame buffer");
+    return false;
   }
   File f = LittleFS.open(logoFile, "r");
   if (f) {
@@ -247,13 +296,19 @@ void drawMessageScreen(const String lines[], size_t count, const String& orienta
   }
   DisplayOverlay::applyBatterySquare(buf, getBatPct());
 
-  const char* outPath = "/msg_screen.bin";
   File out = LittleFS.open(outPath, "w");
+  bool ok = false;
   if (out) {
-    out.write(buf, kFrameBytes);
+    ok = out.write(buf, kFrameBytes) == kFrameBytes;
     out.close();
   }
   free(buf);
+  return ok;
+}
+
+void drawMessageScreen(const String lines[], size_t count, const String& orientation) {
+  const char* outPath = "/msg_screen.bin";
+  if (!prepareMessageScreenFile(lines, count, orientation, outPath)) return;
 
   Epd7in3f epd;
   epd.displayFile(outPath, orientation);
@@ -556,6 +611,92 @@ void actionShowStatus() {
   goToSleep(info.sleepInterval);
 }
 
+void actionFactoryReset() {
+  Serial.println("KEY2 held -- starting factory reset sequence");
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+
+  String orient = sdStr("orientation", "landscape");
+  uint32_t sleepInt = sdCfg["sleep_interval"] | 900;
+
+  gFactoryResetReleased = false;
+  gFactoryResetHighSince = 0;
+
+  if (shouldAbortFactoryResetBeforeRefresh()) {
+    Serial.println("KEY2: factory reset cancelled (button released before refresh)");
+    goToSleep(sleepInt);
+    return;
+  }
+
+  String lines[] = {
+      "PERFORMING FACTORY RESET",
+      "",
+      "CLEARING CONFIG AND PHOTOS...",
+      "WILL REBOOT INTO SETUP MODE",
+  };
+  const char* outPath = "/msg_screen.bin";
+  if (!prepareMessageScreenFile(lines, sizeof(lines) / sizeof(lines[0]), orient, outPath)) {
+    Serial.println("KEY2: failed to prepare factory reset screen");
+    goToSleep(sleepInt);
+    return;
+  }
+
+  if (shouldAbortFactoryResetBeforeRefresh()) {
+    LittleFS.remove(outPath);
+    Serial.println("KEY2: factory reset cancelled (button released before refresh)");
+    goToSleep(sleepInt);
+    return;
+  }
+
+  Epd7in3f epd;
+  bool refreshed = epd.displayFile(outPath, orient, pollFactoryResetButton,
+                                   shouldAbortFactoryResetBeforeRefresh);
+  LittleFS.remove(outPath);
+
+  if (!refreshed) {
+    Serial.println("KEY2: factory reset cancelled before display refresh");
+    goToSleep(sleepInt);
+    return;
+  }
+
+  pollFactoryResetButton();
+  if (gFactoryResetReleased || digitalRead(kKey2Pin) != LOW) {
+    Serial.println("KEY2: factory reset cancelled (button released before refresh finished)");
+    JsonArray images = sdCfg["images"];
+    int idx = sdCfg["image_index"] | 0;
+    if (images.size() > 0 && idx < (int)images.size()) {
+      String imgPath = resolveImagePath(images[idx].as<String>());
+      if (LittleFS.exists(imgPath)) {
+        renderAndSleep(imgPath, orient, sleepInt);
+        return;
+      }
+    }
+    String cancelLines[] = {"FACTORY RESET CANCELLED"};
+    drawMessageScreen(cancelLines, 1, orient);
+    goToSleep(sleepInt);
+    return;
+  }
+
+  Serial.printf("KEY2: refresh complete -- waiting %us before wiping state\n",
+                kFactoryResetConfirmMs / 1000);
+  delay(kFactoryResetConfirmMs);
+
+  Serial.println("KEY2: wiping user config, tokens, and cached images (preserving firmware + logos)");
+  wipeAllInDir(ConfigStore::kDeviceConfigDir);
+  LittleFS.remove(ConfigStore::kWifiConfigPath);
+  LittleFS.remove(ConfigStore::kDeviceConfigPath);
+  LittleFS.remove("/tmp_render.bin");
+  LittleFS.remove("/status_screen.bin");
+  LittleFS.remove("/msg_screen.bin");
+  ConfigStore::begin();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true, true);
+  WiFi.mode(WIFI_OFF);
+
+  hardReboot();
+}
+
 void startForcedWifiSetup() {
   Serial.println("KEY3 held -- forcing WiFi setup portal");
   String macNc = macStr;
@@ -680,7 +821,13 @@ void setup() {
   key1Pressed = wakeKey1 || digitalRead(kKey1Pin) == LOW;
   key2Pressed = wakeKey2 || digitalRead(kKey2Pin) == LOW;
 
-  // KEY3: hold ~3s to force the Wi-Fi setup portal (even with cached images).
+  // After a factory reset reboot, ignore a finger still resting on KEY2 so
+  // the freshly cleared device goes straight into setup AP broadcast mode.
+  if (String(wifiCfg["ssid"] | "").length() == 0 && esp_reset_reason() == ESP_RST_SW) {
+    key2Pressed = false;
+  }
+
+  // KEY3: hold ~2.5s to force the Wi-Fi setup portal (even with cached images).
   if (wakeKey3 || digitalRead(kKey3Pin) == LOW) {
     uint32_t holdStart = millis();
     bool heldEnough = false;
@@ -719,7 +866,19 @@ void setup() {
     return;
   }
   if (key2Pressed) {
-    while (digitalRead(kKey2Pin) == LOW) delay(10);
+    uint32_t holdStart = millis();
+    bool heldEnough = false;
+    while (digitalRead(kKey2Pin) == LOW) {
+      if (millis() - holdStart >= kFactoryResetHoldMs) {
+        heldEnough = true;
+        break;
+      }
+      delay(25);
+    }
+    if (heldEnough) {
+      actionFactoryReset();
+      return;
+    }
     actionToggleOrientation();
     return;
   }

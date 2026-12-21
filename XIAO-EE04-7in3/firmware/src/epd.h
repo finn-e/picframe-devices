@@ -33,6 +33,9 @@ class Epd7in3f {
 
   Epd7in3f();
 
+  using PollCallback = void (*)();
+  using AbortCheckCallback = bool (*)();
+
   // Streams `filepath` (a LittleFS path to a 192,000-byte 4bpp RAW
   // bitstream) to the panel, running the full init -> write RAM -> refresh
   // -> deep-sleep -> power-cut sequence exactly like display_file() in
@@ -40,11 +43,17 @@ class Epd7in3f {
   // (rotate_180 = orientation does NOT contain "upside-down" -- ported
   // verbatim, this is the live working behavior even though it reads
   // backwards).
-  bool displayFile(const char* filepath, const String& orientation);
+  // Optional callbacks allow polling inputs during busy waits / streaming
+  // and aborting cleanly before DISPLAY_REFRESH (0x12) without cutting
+  // panel power mid-waveform.
+  bool displayFile(const char* filepath, const String& orientation,
+                   PollCallback onPoll = nullptr,
+                   AbortCheckCallback shouldAbortBeforeRefresh = nullptr);
 
  private:
   SPIClass spi_;
   bool hasTimeout_ = false;  // sticky latch, mirrors epd.py's self.has_timeout
+  PollCallback onPoll_ = nullptr;
 
   void reset();
   void readBusy(uint32_t timeoutMs = 3000);

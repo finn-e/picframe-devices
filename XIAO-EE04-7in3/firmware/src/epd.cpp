@@ -41,6 +41,7 @@ void Epd7in3f::readBusy(uint32_t timeoutMs) {
   delay(200);
   uint32_t start = millis();
   while (digitalRead(kBusyPin) == LOW) {
+    if (onPoll_) onPoll_();
     delay(10);
     if (millis() - start > timeoutMs) {
       Serial.printf("EPD busy timeout (%us)!\n", timeoutMs / 1000);
@@ -170,13 +171,17 @@ void Epd7in3f::turnOnDisplay() {
   readBusy();
 }
 
-bool Epd7in3f::displayFile(const char* filepath, const String& orientation) {
+bool Epd7in3f::displayFile(const char* filepath, const String& orientation,
+                           PollCallback onPoll,
+                           AbortCheckCallback shouldAbortBeforeRefresh) {
+  onPoll_ = onPoll;
   init();
   sendCommand(0x10);  // Write RAM
 
   File f = LittleFS.open(filepath, "r");
   if (!f) {
     Serial.printf("EPD: failed to open %s\n", filepath);
+    onPoll_ = nullptr;
     return false;
   }
 
@@ -194,6 +199,7 @@ bool Epd7in3f::displayFile(const char* filepath, const String& orientation) {
     const int kNumChunks = 48;  // 4000 * 48 == kFrameBytes (192000)
     uint8_t chunk[kChunkSize];
     for (int chunkIdx = kNumChunks - 1; chunkIdx >= 0; --chunkIdx) {
+      if (onPoll_) onPoll_();
       f.seek((uint32_t)chunkIdx * kChunkSize, SeekSet);
       f.read(chunk, kChunkSize);
       for (size_t j = 0; j < kChunkSize / 2; ++j) {
@@ -208,6 +214,7 @@ bool Epd7in3f::displayFile(const char* filepath, const String& orientation) {
     uint8_t chunk[4096];
     size_t n;
     while ((n = f.read(chunk, sizeof(chunk))) > 0) {
+      if (onPoll_) onPoll_();
       spi_.writeBytes(chunk, n);
     }
   }
@@ -215,6 +222,17 @@ bool Epd7in3f::displayFile(const char* filepath, const String& orientation) {
 
   spi_.endTransaction();
   digitalWrite(kCsPin, HIGH);
+
+  if (shouldAbortBeforeRefresh && shouldAbortBeforeRefresh()) {
+    sendCommand(0x02);  // POWER_OFF
+    sendData((uint8_t)0x00);
+    readBusy();
+    sendCommand(0x07);  // Deep Sleep
+    sendData((uint8_t)0xA5);
+    digitalWrite(kPowerPin, LOW);
+    onPoll_ = nullptr;
+    return false;
+  }
 
   turnOnDisplay();
 
@@ -224,5 +242,6 @@ bool Epd7in3f::displayFile(const char* filepath, const String& orientation) {
 
   // Cut panel power via TPS22916.
   digitalWrite(kPowerPin, LOW);
+  onPoll_ = nullptr;
   return true;
 }

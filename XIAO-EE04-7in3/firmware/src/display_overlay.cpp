@@ -647,12 +647,12 @@ void renderStatusScreen(uint8_t* buf, const StatusScreenInfo& info) {
   int footerY = ch - (isPortrait ? 28 : 22);
   fillRectV(buf, 0, footerY, cw, 1, kColBlack, isPortrait);
   if (!isPortrait) {
-    String leg = "KEY1: NEXT (HOLD: STATUS)   KEY2: ROTATE   KEY3 HOLD 3S: WI-FI   RST: SYNC";
+    String leg = "KEY1: NEXT (HOLD: STATUS)  KEY2: ROTATE (HOLD: RESET)  KEY3 HOLD: WI-FI  RST: SYNC";
     int lx = max(4, (cw - (int)leg.length() * kGlyphStride) / 2);
     drawTextV(buf, leg, lx, footerY + 8, 1, kColBlack, false);
   } else {
-    String leg1 = "KEY1: NEXT (HOLD: STATUS)   KEY2: ROTATE";
-    String leg2 = "KEY3 HOLD 3S: WI-FI   RST: SYNC";
+    String leg1 = "KEY1: NEXT (HOLD: STATUS)  KEY2: ROTATE (HOLD: RESET)";
+    String leg2 = "KEY3 HOLD: WI-FI   RST: SYNC";
     drawTextV(buf, leg1, max(4, (cw - (int)leg1.length() * kGlyphStride) / 2), footerY + 5, 1,
               kColBlack, true);
     drawTextV(buf, leg2, max(4, (cw - (int)leg2.length() * kGlyphStride) / 2), footerY + 16, 1,
