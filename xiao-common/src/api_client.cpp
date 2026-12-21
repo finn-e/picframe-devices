@@ -72,7 +72,9 @@ bool ApiClient::callUpdate(const String& serverUrl, const String& mac, const Str
 }
 
 bool ApiClient::callDailyConfig(const String& serverUrl, const String& mac, const String& token,
-                                 const String& fwVersion, JsonDocument& outDoc) {
+                                 const String& fwVersion, JsonDocument& outDoc,
+                                 bool* outFactoryReset) {
+  if (outFactoryReset) *outFactoryReset = false;
   WiFiClientSecure secureClient;
   HTTPClient http;
   String url = serverUrl + "/api/frame-config";
@@ -80,6 +82,12 @@ bool ApiClient::callDailyConfig(const String& serverUrl, const String& mac, cons
   http.setTimeout(10000);
   makeHeaders(http, mac, token, fwVersion);
   int code = http.GET();
+  if (code == 410) {
+    if (outFactoryReset) *outFactoryReset = true;
+    Serial.printf("[frame-config] GET %s -> HTTP 410 (remote factory reset)\n", url.c_str());
+    http.end();
+    return false;
+  }
   if (code != 200) {
     // Kept permanently: a non-200 here (usually a bad/stale device token)
     // is otherwise indistinguishable from any other "CONFIG FAILED" cause
@@ -142,7 +150,8 @@ int ApiClient::callDailyZip(const String& serverUrl, const String& mac, const St
 
 bool ApiClient::callRefresh(const String& serverUrl, const String& mac, const String& token,
                              bool skip, bool hasBattery, int batteryPct,
-                             RefreshResult& outResult) {
+                             RefreshResult& outResult, bool* outFactoryReset) {
+  if (outFactoryReset) *outFactoryReset = false;
   WiFiClientSecure secureClient;
   HTTPClient http;
   String url = serverUrl + "/api/refresh";
@@ -158,6 +167,12 @@ bool ApiClient::callRefresh(const String& serverUrl, const String& mac, const St
   serializeJson(payload, body);
 
   int code = http.POST(body);
+  if (code == 410) {
+    if (outFactoryReset) *outFactoryReset = true;
+    Serial.printf("[refresh] POST %s -> HTTP 410 (remote factory reset)\n", url.c_str());
+    http.end();
+    return false;
+  }
   if (code != 200) {
     http.end();
     return false;
@@ -218,6 +233,19 @@ bool ApiClient::callRegister(const String& serverUrl, const String& mac, const S
   return true;
 }
 
+bool ApiClient::callDeregister(const String& serverUrl, const String& mac, const String& token) {
+  WiFiClientSecure secureClient;
+  HTTPClient http;
+  String url = serverUrl + "/api/deregister";
+  if (!beginRequest(http, secureClient, url)) return false;
+  http.setTimeout(5000);
+  makeHeaders(http, mac, token);
+  int code = http.POST("{}");
+  Serial.printf("[deregister] POST %s -> HTTP %d\n", url.c_str(), code);
+  http.end();
+  return code == 200;
+}
+
 namespace {
 
 // One POST /api/register attempt with the full boot.py payload shape.
@@ -226,7 +254,9 @@ namespace {
 // to issue a new one).
 bool tryRegisterAttempt(const String& serverUrl, const String& mac, const String& username,
                         const String& password, const String& hwProfile,
-                        const String& resolution, String& outToken) {
+                        const String& resolution, String& outToken,
+                        int* outHttpCode = nullptr) {
+  if (outHttpCode) *outHttpCode = 0;
   WiFiClientSecure secureClient;
   HTTPClient http;
   String url = serverUrl + "/api/register";
@@ -244,6 +274,7 @@ bool tryRegisterAttempt(const String& serverUrl, const String& mac, const String
   serializeJson(payload, body);
 
   int code = http.POST(body);
+  if (outHttpCode) *outHttpCode = code;
   String respBody = http.getString();
   http.end();
 
@@ -275,13 +306,20 @@ bool tryRegisterAttempt(const String& serverUrl, const String& mac, const String
 bool ApiClient::registerWithCascade(const String& serverUrl, const String& mac,
                                      const String& username, const String& storedToken,
                                      const String& adminPassword, const String& hwProfile,
-                                     const String& resolution, String& outToken) {
+                                     const String& resolution, String& outToken,
+                                     bool* outFactoryReset) {
+  if (outFactoryReset) *outFactoryReset = false;
   bool usedStoredToken = storedToken.length() > 0;
   String firstPassword = usedStoredToken ? storedToken : adminPassword;
 
   String token;
+  int httpCode = 0;
   bool ok = tryRegisterAttempt(serverUrl, mac, username, firstPassword, hwProfile, resolution,
-                                token);
+                                token, &httpCode);
+  if (httpCode == 410) {
+    if (outFactoryReset) *outFactoryReset = true;
+    return false;
+  }
   if (ok) {
     if (token.length() > 0 && token != storedToken) {
       outToken = token;
@@ -293,7 +331,12 @@ bool ApiClient::registerWithCascade(const String& serverUrl, const String& mac,
   // Token was stale -- retry once with the stored admin/user password,
   // mirroring boot.py's `elif used_token and admin_password:` branch.
   if (usedStoredToken && adminPassword.length() > 0) {
-    ok = tryRegisterAttempt(serverUrl, mac, username, adminPassword, hwProfile, resolution, token);
+    ok = tryRegisterAttempt(serverUrl, mac, username, adminPassword, hwProfile, resolution, token,
+                            &httpCode);
+    if (httpCode == 410) {
+      if (outFactoryReset) *outFactoryReset = true;
+      return false;
+    }
     if (ok) {
       if (token.length() > 0) {
         outToken = token;
@@ -304,7 +347,11 @@ bool ApiClient::registerWithCascade(const String& serverUrl, const String& mac,
   }
 
   // Final fallback: re-pair window with an empty password.
-  ok = tryRegisterAttempt(serverUrl, mac, username, "", hwProfile, resolution, token);
+  ok = tryRegisterAttempt(serverUrl, mac, username, "", hwProfile, resolution, token, &httpCode);
+  if (httpCode == 410) {
+    if (outFactoryReset) *outFactoryReset = true;
+    return false;
+  }
   if (ok && token.length() > 0) {
     outToken = token;
     return true;

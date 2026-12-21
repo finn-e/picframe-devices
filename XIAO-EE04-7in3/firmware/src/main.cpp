@@ -182,6 +182,7 @@ void waitWithButtons(uint32_t seconds);
 void startForcedWifiSetup();
 void actionShowStatus();
 void actionFactoryReset();
+void actionRemoteFactoryReset();
 void actionToggleOrientation();
 void actionKeySkip();
 
@@ -447,22 +448,32 @@ void runConnectedSequence() {
   {
     String adminPw = wifiCfg["admin_password"] | String("");
     String newToken;
+    bool factoryReset = false;
     Serial.printf("[register] username=%s storedToken.len=%d adminPassword.len=%d\n",
                   (wifiCfg["username"] | String("")).c_str(), token.length(), adminPw.length());
     if (ApiClient::registerWithCascade(serverUrl, macStr, wifiCfg["username"] | String(""),
-                                        token, adminPw, kHwProfile, kResolution, newToken)) {
+                                        token, adminPw, kHwProfile, kResolution, newToken,
+                                        &factoryReset)) {
       wifiCfg["token"] = newToken;
       ConfigStore::saveWifiConfig(wifiCfg);
       token = newToken;
       Serial.println("Device token updated via registration cascade.");
+    } else if (factoryReset) {
+      actionRemoteFactoryReset();
+      return;
     } else {
       Serial.println("[register] cascade returned false -- no new token persisted");
     }
   }
 
   JsonDocument dcfg;
+  bool factoryReset = false;
   if (!ApiClient::callDailyConfig(serverUrl, macStr, token, FW_VERSION,
-                                   dcfg)) {
+                                   dcfg, &factoryReset)) {
+    if (factoryReset) {
+      actionRemoteFactoryReset();
+      return;
+    }
     failReason = "CONFIG FAILED";
     runOfflineFallback();
     return;
@@ -505,7 +516,11 @@ void runConnectedSequence() {
   RefreshResult result;
   int batPct = getBatPct();
   if (!ApiClient::callRefresh(serverUrl, macStr, token, /*skip=*/true, batPct >= 0, batPct,
-                               result)) {
+                               result, &factoryReset)) {
+    if (factoryReset) {
+      actionRemoteFactoryReset();
+      return;
+    }
     failReason = "REFRESH FAILED";
     runOfflineFallback();
     return;
@@ -611,6 +626,60 @@ void actionShowStatus() {
   goToSleep(info.sleepInterval);
 }
 
+void wipeAndRebootToOnboarding(bool notifyServer) {
+  if (notifyServer) {
+    String ssid = wifiCfg["ssid"] | String("");
+    String pwd = wifiCfg["password"] | String("");
+    String serverUrl = wifiCfg["server_url"] | String("https://picframes.treee.house");
+    String token = wifiCfg["token"] | String("");
+    if (ssid.length() > 0 && token.length() > 0 && serverUrl.length() > 0) {
+      if (WiFi.status() == WL_CONNECTED ||
+          WifiManager::connectStation(ssid, pwd, /*maxAttempts=*/1, /*attemptTimeoutMs=*/8000)) {
+        ApiClient::callDeregister(serverUrl, macStr, token);
+      } else {
+        Serial.println("deregister: WiFi unavailable -- continuing local wipe");
+      }
+    }
+  }
+
+  Serial.println("Wiping user config, tokens, and cached images (preserving firmware + logos)");
+  wipeAllInDir(ConfigStore::kDeviceConfigDir);
+  LittleFS.remove(ConfigStore::kWifiConfigPath);
+  LittleFS.remove(ConfigStore::kDeviceConfigPath);
+  LittleFS.remove("/tmp_render.bin");
+  LittleFS.remove("/status_screen.bin");
+  LittleFS.remove("/msg_screen.bin");
+  ConfigStore::begin();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true, true);
+  WiFi.mode(WIFI_OFF);
+
+  hardReboot();
+}
+
+void actionRemoteFactoryReset() {
+  Serial.println("Server signaled HTTP 410 (device deleted) -- performing remote factory reset");
+  String serverUrl = wifiCfg["server_url"] | String("https://picframes.treee.house");
+  String token = wifiCfg["token"] | String("");
+  if (token.length() > 0 && serverUrl.length() > 0 && WiFi.status() == WL_CONNECTED) {
+    ApiClient::callDeregister(serverUrl, macStr, token);
+  }
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+
+  String orient = sdStr("orientation", "landscape");
+  String lines[] = {
+      "FRAME REMOVED FROM SERVER",
+      "",
+      "CLEARING CONFIG AND PHOTOS...",
+      "REBOOTING INTO SETUP MODE",
+  };
+  drawMessageScreen(lines, sizeof(lines) / sizeof(lines[0]), orient);
+  delay(kFactoryResetConfirmMs);
+  wipeAndRebootToOnboarding(/*notifyServer=*/false);
+}
+
 void actionFactoryReset() {
   Serial.println("KEY2 held -- starting factory reset sequence");
   WiFi.disconnect(true);
@@ -681,20 +750,7 @@ void actionFactoryReset() {
                 kFactoryResetConfirmMs / 1000);
   delay(kFactoryResetConfirmMs);
 
-  Serial.println("KEY2: wiping user config, tokens, and cached images (preserving firmware + logos)");
-  wipeAllInDir(ConfigStore::kDeviceConfigDir);
-  LittleFS.remove(ConfigStore::kWifiConfigPath);
-  LittleFS.remove(ConfigStore::kDeviceConfigPath);
-  LittleFS.remove("/tmp_render.bin");
-  LittleFS.remove("/status_screen.bin");
-  LittleFS.remove("/msg_screen.bin");
-  ConfigStore::begin();
-
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect(true, true);
-  WiFi.mode(WIFI_OFF);
-
-  hardReboot();
+  wipeAndRebootToOnboarding(/*notifyServer=*/true);
 }
 
 void startForcedWifiSetup() {
@@ -741,9 +797,14 @@ void actionKeySkip() {
   if (ensureWifiConnected()) {
     RefreshResult result;
     int batPct = getBatPct();
+    bool factoryReset = false;
     bool ok = ApiClient::callRefresh(wifiCfg["server_url"] | String("https://picframes.treee.house"),
                                       macStr, wifiCfg["token"] | String(""), /*skip=*/true,
-                                      batPct >= 0, batPct, result);
+                                      batPct >= 0, batPct, result, &factoryReset);
+    if (factoryReset) {
+      actionRemoteFactoryReset();
+      return;
+    }
     if (ok) {
       sdCfg["image_index"] = result.imageIndex;
       sdCfg["orientation"] = result.currentOrientation;

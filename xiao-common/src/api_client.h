@@ -60,8 +60,11 @@ class ApiClient {
 
   // GET /api/daily-config. Returns true and populates `outDoc` on success
   // (HTTP 200), false otherwise (mirrors call_daily_config's raise).
+  // When the server returns HTTP 410 (device deleted remotely), sets
+  // `*outFactoryReset = true` if provided.
   static bool callDailyConfig(const String& serverUrl, const String& mac, const String& token,
-                               const String& fwVersion, JsonDocument& outDoc);
+                               const String& fwVersion, JsonDocument& outDoc,
+                               bool* outFactoryReset = nullptr);
 
   // GET /api/daily-zip?version=<dailyZipVersion>, streamed to `destPath` on
   // LittleFS. Returns 1 if a new zip was downloaded, 0 if already current
@@ -72,10 +75,11 @@ class ApiClient {
   // POST /api/refresh. `hasBattery` selects whether `batteryPct` is
   // included in the payload (mirrors battery=None being omitted). Returns
   // true and fills `outResult` on success, false otherwise (mirrors
-  // call_refresh's raise).
+  // call_refresh's raise). When the server returns HTTP 410 (device deleted
+  // remotely), sets `*outFactoryReset = true` if provided.
   static bool callRefresh(const String& serverUrl, const String& mac, const String& token,
                            bool skip, bool hasBattery, int batteryPct,
-                           RefreshResult& outResult);
+                           RefreshResult& outResult, bool* outFactoryReset = nullptr);
 
   // POST /api/change-orientation. Fail-soft: always returns, errors are
   // swallowed (mirrors call_change_orientation's try/except with no raise).
@@ -102,10 +106,16 @@ class ApiClient {
   // the token was unchanged (nothing new to persist) -- callers should
   // treat "false" as "keep using storedToken", matching boot.py's
   // behavior of leaving wifi_cfg['token'] alone in that case.
+  // POST /api/deregister. Tells the server this frame has cleared its local
+  // config (or acknowledges a queued remote reset). Fail-soft: returns true
+  // on HTTP 200, false on any error.
+  static bool callDeregister(const String& serverUrl, const String& mac, const String& token);
+
   static bool registerWithCascade(const String& serverUrl, const String& mac,
                                    const String& username, const String& storedToken,
                                    const String& adminPassword, const String& hwProfile,
-                                   const String& resolution, String& outToken);
+                                   const String& resolution, String& outToken,
+                                   bool* outFactoryReset = nullptr);
 };
 
 }  // namespace XiaoCommon

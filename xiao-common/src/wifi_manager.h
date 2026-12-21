@@ -74,7 +74,9 @@ class WifiManager {
   // (WiFi.mode(WIFI_OFF) -> delay(500) -> WIFI_STA -> delay(200)) before
   // retrying. Returns true if connected by the time attempts are
   // exhausted.
-  static bool connectStation(const String& ssid, const String& password);
+  static bool connectStation(const String& ssid, const String& password,
+                             int maxAttempts = kConnectAttempts,
+                             uint32_t attemptTimeoutMs = kConnectAttemptTimeoutMs);
 
   // ---- AP-mode captive portal (mirrors start_ap_and_portal) ----
   //

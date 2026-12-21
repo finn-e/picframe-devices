@@ -160,14 +160,15 @@ String WifiManager::macAddress() {
   return String(buf);
 }
 
-bool WifiManager::connectStation(const String& ssid, const String& password) {
+bool WifiManager::connectStation(const String& ssid, const String& password,
+                                 int maxAttempts, uint32_t attemptTimeoutMs) {
   WiFi.mode(WIFI_STA);
   if (WiFi.status() == WL_CONNECTED) return true;
 
-  for (int attempt = 0; attempt < kConnectAttempts; attempt++) {
+  for (int attempt = 0; attempt < maxAttempts; attempt++) {
     WiFi.begin(ssid.c_str(), password.c_str());
     uint32_t start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < kConnectAttemptTimeoutMs) {
+    while (WiFi.status() != WL_CONNECTED && millis() - start < attemptTimeoutMs) {
       delay(200);
     }
     if (WiFi.status() == WL_CONNECTED) return true;
