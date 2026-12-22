@@ -3,6 +3,10 @@
 #include <LittleFS.h>
 
 namespace {
+
+// The new 3D-printed case mounts the board turned 180 degrees from the original
+// mount, so everything is drawn flipped by default. false = original mount.
+constexpr bool kPanelMountedFlipped = true;
 constexpr uint32_t kSpiHz = 10000000;
 }
 
@@ -189,10 +193,14 @@ bool Epd7in3f::displayFile(const char* filepath, const String& orientation,
   digitalWrite(kCsPin, LOW);
   spi_.beginTransaction(SPISettings(kSpiHz, MSBFIRST, SPI_MODE0));
 
-  // rotate_180 = orientation does NOT contain "upside-down" -- ported
-  // verbatim from epd.py; this looks backwards but is the live, working
-  // behavior on real hardware. Do not "fix" it.
-  bool rotate180 = orientation.indexOf("upside-down") < 0;
+  // Baseline (from epd.py, the live behaviour on the ORIGINAL mount):
+  // rotate_180 = orientation does NOT contain "upside-down". That looks
+  // backwards but was correct for the old case. The current 3D-printed case
+  // seats the board turned 180 degrees, so kPanelMountedFlipped inverts the
+  // result: "landscape" (and every orientation, incl. the setup/message
+  // screens) now comes out the right way up. Set it false for the old mount.
+  bool rotate180 =
+      (orientation.indexOf("upside-down") < 0) != kPanelMountedFlipped;
 
   if (rotate180) {
     const size_t kChunkSize = 4000;

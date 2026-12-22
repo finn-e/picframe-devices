@@ -40,9 +40,8 @@ class Epd7in3f {
   // bitstream) to the panel, running the full init -> write RAM -> refresh
   // -> deep-sleep -> power-cut sequence exactly like display_file() in
   // epd.py. `orientation` selects the 180-degree rotation-on-the-fly path
-  // (rotate_180 = orientation does NOT contain "upside-down" -- ported
-  // verbatim, this is the live working behavior even though it reads
-  // backwards).
+  // (baseline rotate_180 = orientation does NOT contain "upside-down",
+  // inverted when kPanelMountedFlipped is true -- see epd.cpp).
   // Optional callbacks allow polling inputs during busy waits / streaming
   // and aborting cleanly before DISPLAY_REFRESH (0x12) without cutting
   // panel power mid-waveform.
